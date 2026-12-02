@@ -13,11 +13,7 @@ from ..configs.vp_growth_config import VPGrowthConfig, parse_vp_growth_file
 from ..io.logger import get_screen_logger
 from ..io.trajectory import MPITrajReader
 from ..io.vp_growth import grow_vp_trajectory
-from .base import (
-    _apply_config_overrides,
-    _build_workflow_cli_parser,
-    _parse_cli_overrides,
-)
+from .base import _run_transformation_cli
 
 
 _BROADCAST_SEGMENT_LIMIT = 2
@@ -87,45 +83,20 @@ class VPGrowthWorkflow:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """``acg-vpgrower`` entry point."""
-    parser = _build_workflow_cli_parser(
+    screen_logger = get_screen_logger("vp_growth", start_time=time.monotonic())
+    result, comm = _run_transformation_cli(
+        VPGrowthWorkflow,
+        parse_vp_growth_file,
         prog="acg-vpgrower",
         description=(
             "Grow VP atoms on a CG trajectory and emit LAMMPS data plus "
             "latent settings."
         ),
+        argv=argv,
     )
-    parser.add_argument(
-        "--no-mpi",
-        action="store_true",
-        help="Force serial mode even if mpi4py is importable.",
-    )
-    args, unknown = parser.parse_known_args(argv)
-    overrides = _parse_cli_overrides(unknown)
-    screen_logger = get_screen_logger("vp_growth", start_time=time.monotonic())
-
-    comm = None
-    mpi_reason: Optional[str] = None
-    if not args.no_mpi:
-        try:
-            from mpi4py import MPI
-
-            comm = MPI.COMM_WORLD
-            if comm.Get_size() == 1:
-                comm = None
-                mpi_reason = "single-rank MPI world"
-        except ImportError:
-            mpi_reason = "mpi4py not importable"
-
-    config = parse_vp_growth_file(args.config) if args.config else VPGrowthConfig()
-    config = _apply_config_overrides(config, overrides)
-    result = VPGrowthWorkflow(config, comm=comm).run()
-
-    rank = 0 if comm is None else int(comm.Get_rank())
-    if rank == 0:
+    if comm is None or int(comm.Get_rank()) == 0:
         with (result.output_dir / "acgreturn.pkl").open("wb") as handle:
             pickle.dump(result, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        if not args.no_mpi and comm is None and mpi_reason is not None:
-            screen_logger.warning("running in serial (%s)", mpi_reason)
         screen_logger.info("universe_strategy = %s", result.universe_strategy)
         screen_logger.info("output_dir = %s", result.output_dir)
         screen_logger.info("latent = %s", result.latent_settings_path)

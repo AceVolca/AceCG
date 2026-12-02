@@ -9,7 +9,9 @@ Pipeline
 1. Parse :class:`~AceCG.configs.trajmap_config.TrajMapConfig`.
 2. Rank 0 opens the AA *topology* alone (cheap), compiles the mapping YAML into a
    :class:`~AceCG.topology.cgmap.CGMapSpec`, and validates it against the real
-   atom count and masses.
+   atom count and masses. For ``unwrap = molecule`` it also compiles each
+   molecule's bond spanning tree from the topology's bonds (guessed from its
+   coordinates when it lists none).
 3. :class:`~AceCG.io.trajectory.MPITrajReader` scans the trajectory once on
    rank 0 and broadcasts the plan — frame count, selected frame ids, per-segment
    frame counts, XDR frame offsets — alongside the spec. No rank repeats the
@@ -54,15 +56,12 @@ from ..io.logger import get_screen_logger
 from ..io.trajmap import map_cg_trajectory
 from ..io.trajectory import (
     MPITrajReader,
+    broadcast_root_outcome,
     format_for_path,
     open_universe,
 )
-from ..topology.cgmap import CGMapSpec, load_cgmap_spec, load_mapping_yaml
-from .base import (
-    _apply_config_overrides,
-    _build_workflow_cli_parser,
-    _parse_cli_overrides,
-)
+from ..topology.cgmap import CGMapSpec, guess_bonds, load_cgmap_spec, load_mapping_yaml
+from .base import _run_transformation_cli
 
 
 __all__ = ["TrajMapResult", "TrajMapWorkflow", "main"]
@@ -171,59 +170,63 @@ class TrajMapWorkflow:
         traj_paths: Sequence[str],
         map_path: Path,
     ) -> Tuple[CGMapSpec, bool]:
-        """Compile the mapping YAML against the real AA atom count.
+        """Compile the mapping YAML against the real AA topology on rank 0.
 
-        Returns the spec and whether topology masses were needed for the
-        centre-of-mass fallback.
+        Returns the spec, broadcast to every rank, and whether topology masses
+        were needed for the centre-of-mass fallback. With ``unwrap =
+        molecule`` the spec also carries each molecule's bond tree, built here
+        from the topology's bonds — or, for a topology that lists none (GRO,
+        a PDB without CONECT records), from bonds guessed on its coordinates.
         """
-        cfg = self.config
-        rank = 0 if self.comm is None else int(self.comm.Get_rank())
-        masses = None
-        n_atoms = None
-        cg_topology = None
-        root_error = None
-        if rank == 0:
+        outcome = None
+        if self.comm is None or int(self.comm.Get_rank()) == 0:
             try:
-                reader_topology = self._trajectory_reader_topology(topology_path, traj_paths)
-                if topology_path is None or reader_topology is None:
-                    n_atoms = int(_trajectory_n_atoms(traj_paths[0]))
-                else:
-                    topology_universe = open_universe(
-                        topology_path, topology_format=cfg.aa.topology_format
-                    )
-                    n_atoms = int(topology_universe.atoms.n_atoms)
-                if topology_path is not None and cfg.mapping.use_topology_masses:
-                    if reader_topology is None:
-                        topology_universe = open_universe(
-                            topology_path, topology_format=cfg.aa.topology_format
-                        )
-                        if int(topology_universe.atoms.n_atoms) != n_atoms:
-                            raise ValueError(
-                                "AA topology and trajectory have different atom counts: "
-                                f"{topology_universe.atoms.n_atoms} and {n_atoms}."
-                            )
-                    # A topology that carries no masses at all is a legitimate
-                    # input — MDAnalysis signals it with NoDataError, which
-                    # subclasses AttributeError, so `getattr` covers exactly
-                    # that case. Any other failure is a real one and raises:
-                    # these masses become the centre-of-mass x-weights, so
-                    # silently dropping them changes where every CG site sits.
-                    raw_masses = getattr(topology_universe.atoms, "masses", None)
-                    masses = (
-                        None
-                        if raw_masses is None
-                        else np.asarray(raw_masses, dtype=np.float64)
-                    )
-                if cfg.mapping.cg_topology is not None:
-                    if cfg.mapping.cg_topology == "":
-                        cg_topology = {}
-                    else:
-                        block_path = (map_path.parent / cfg.mapping.cg_topology).resolve()
-                        block = load_mapping_yaml(block_path)
-                        cg_topology = dict(block.get("cg-topology", block))
+                outcome = (self._compile_on_root(topology_path, traj_paths, map_path), None)
             except Exception as exc:
-                root_error = exc
+                outcome = (None, exc)
+        return broadcast_root_outcome(outcome, comm=self.comm)
 
+    def _compile_on_root(
+        self,
+        topology_path: Optional[Path],
+        traj_paths: Sequence[str],
+        map_path: Path,
+    ) -> Tuple[CGMapSpec, bool]:
+        cfg = self.config
+        # The topology is parsed only when something needs it: a 1.2-million-atom
+        # .gro beside an XTC is worth skipping when its masses and bonds are not.
+        self_describing = self._trajectory_reader_topology(topology_path, traj_paths) is None
+        topology_universe = None
+        if topology_path is not None and (
+            not self_describing or cfg.mapping.use_topology_masses or cfg.run.unwrap == "molecule"
+        ):
+            topology_universe = open_universe(topology_path, topology_format=cfg.aa.topology_format)
+        if topology_universe is None or self_describing:
+            n_atoms = int(_trajectory_n_atoms(traj_paths[0]))
+        else:
+            n_atoms = int(topology_universe.atoms.n_atoms)
+        if topology_universe is not None and int(topology_universe.atoms.n_atoms) != n_atoms:
+            raise ValueError(
+                "AA topology and trajectory have different atom counts: "
+                f"{topology_universe.atoms.n_atoms} and {n_atoms}."
+            )
+        masses = None
+        if topology_universe is not None and cfg.mapping.use_topology_masses:
+            # A topology that carries no masses at all is a legitimate input —
+            # MDAnalysis signals it with NoDataError, which subclasses
+            # AttributeError, so `getattr` covers exactly that case. Any other
+            # failure is a real one and raises: these masses become the
+            # centre-of-mass x-weights, so silently dropping them changes where
+            # every CG site sits.
+            raw_masses = getattr(topology_universe.atoms, "masses", None)
+            masses = None if raw_masses is None else np.asarray(raw_masses, dtype=np.float64)
+        cg_topology = None
+        if cfg.mapping.cg_topology is not None:
+            if cfg.mapping.cg_topology == "":
+                cg_topology = {}
+            else:
+                block = load_mapping_yaml((map_path.parent / cfg.mapping.cg_topology).resolve())
+                cg_topology = dict(block.get("cg-topology", block))
         spec = load_cgmap_spec(
             map_path,
             index_base=cfg.mapping.index_base,
@@ -232,9 +235,17 @@ class TrajMapWorkflow:
             mol_reference=cfg.mapping.mol_reference,
             cg_topology=cg_topology,
             strict_weights=cfg.mapping.strict_weights,
-            comm=self.comm,
-            root_error=root_error,
         )
+        if cfg.run.unwrap == "molecule":
+            if topology_universe is None:
+                raise ValueError(
+                    "[trajmap] unwrap = molecule makes each molecule whole along its AA "
+                    "bonds, so it needs [aa] topology: one that lists bonds (TPR, PSF, "
+                    "LAMMPS data) or carries coordinates to guess them from (GRO, PDB). "
+                    "Without a topology use unwrap = bead, or unwrap = none for an "
+                    "already-whole trajectory."
+                )
+            spec = spec.with_aa_bonds(_molecule_bonds(topology_universe, spec))
         return spec, masses is not None
 
     def _trajectory_reader_topology(
@@ -251,6 +262,26 @@ class TrajMapWorkflow:
 
 
 # ─── helpers ────────────────────────────────────────────────────────
+
+
+def _molecule_bonds(universe: Any, spec: CGMapSpec) -> np.ndarray:
+    """AA bonds for the molecule trees: the topology's own, else guessed.
+
+    A topology that lists bonds (TPR, PSF, LAMMPS data, a PDB with CONECT
+    records) is authoritative. Otherwise bonds are guessed from its own
+    coordinates over the mapped index range, with the topology's box when it
+    has one, so the reference structure need not be whole.
+    """
+    if hasattr(universe.atoms, "bonds") and len(universe.bonds):
+        return np.asarray(universe.bonds.indices, dtype=np.int64)
+    atoms = universe.atoms[int(spec.atom_indices[0]) : int(spec.atom_indices[-1]) + 1]
+    elements = getattr(atoms, "elements", None)
+    if elements is None or not all(str(element).strip() for element in elements):
+        elements = atoms.types
+    box = universe.dimensions
+    return int(atoms.indices[0]) + guess_bonds(
+        atoms.positions, elements, box=None if box is None or not np.all(box[:3] > 0.0) else box
+    )
 
 
 def _trajectory_n_atoms(path: str) -> int:
@@ -271,49 +302,20 @@ def _trajectory_n_atoms(path: str) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """``acg-trajmap`` entry point."""
-    parser = _build_workflow_cli_parser(
+    screen_logger = get_screen_logger("trajmap", start_time=time.monotonic())
+    result, comm = _run_transformation_cli(
+        TrajMapWorkflow,
+        parse_trajmap_file,
         prog="acg-trajmap",
         description=(
             "Map an all-atom trajectory onto CG sites with an OpenMSCG-format "
             "mapping YAML, in parallel over MPI."
         ),
+        argv=argv,
     )
-    parser.add_argument(
-        "--no-mpi",
-        action="store_true",
-        help="Force serial mode even if mpi4py is importable.",
-    )
-    args, unknown = parser.parse_known_args(argv)
-    overrides = _parse_cli_overrides(unknown)
-    screen_logger = get_screen_logger("trajmap", start_time=time.monotonic())
-
-    if not args.config:
-        parser.error("acg-trajmap requires a trajmap .acg config file.")
-
-    comm = None
-    mpi_reason: Optional[str] = None
-    if not args.no_mpi:
-        try:
-            from mpi4py import MPI
-
-            comm = MPI.COMM_WORLD
-            if comm.Get_size() == 1:
-                comm = None
-                mpi_reason = "single-rank MPI world"
-        except ImportError:
-            comm = None
-            mpi_reason = "mpi4py not importable"
-
-    cfg = parse_trajmap_file(args.config)
-    cfg = _apply_config_overrides(cfg, overrides)
-    result = TrajMapWorkflow(cfg, comm=comm).run()
-
-    rank = 0 if comm is None else int(comm.Get_rank())
-    if rank == 0:
+    if comm is None or int(comm.Get_rank()) == 0:
         with open(result.output_dir / "acgreturn.pkl", "wb") as handle:
             pickle.dump(result, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        if not args.no_mpi and comm is None and mpi_reason is not None:
-            screen_logger.warning("running in serial (%s)", mpi_reason)
         screen_logger.info("output_dir = %s", result.output_dir)
         screen_logger.info("frames = %d, sites = %d", result.n_frames, result.n_sites)
         if result.trajectory_path is not None:

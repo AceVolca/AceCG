@@ -216,3 +216,40 @@ def test_h_bonds_raises_when_no_hydrogen_can_be_identified():
             _known_pairs(config, spec, layout, DPPC_AA_TOPOLOGY)
     finally:
         trajectory_module.open_universe = original
+
+
+def _union_find_one_hot(n_atoms, pairs):
+    """The replaced pure-Python union-find, kept as the labelling reference."""
+    parent = list(range(n_atoms))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for left, right in np.asarray(pairs, dtype=np.int64).reshape(-1, 2):
+        left, right = root(int(left)), root(int(right))
+        if left != right:
+            parent[max(left, right)] = min(left, right)
+    _, inverse = np.unique([root(index) for index in range(n_atoms)], return_inverse=True)
+    return np.eye(int(inverse.max()) + 1)[inverse]
+
+
+@pytest.mark.parametrize("constraints", ["h-bonds", "all-bonds"])
+def test_components_match_union_find_on_the_real_bond_graph(constraints):
+    layout, _, pairs = _resolve(constraints)
+    width = layout[0]["coordinate"].shape[1]
+    np.testing.assert_array_equal(
+        _components(width, pairs[0]), _union_find_one_hot(width, pairs[0])
+    )
+
+
+@pytest.mark.parametrize("seed", [3, 4, 5, 6])
+def test_components_match_union_find_on_random_graphs(seed):
+    generator = np.random.default_rng(seed)
+    n_atoms = int(generator.integers(2, 40))
+    pairs = generator.integers(0, n_atoms, size=(int(generator.integers(0, 30)), 2))
+    np.testing.assert_array_equal(
+        _components(n_atoms, pairs), _union_find_one_hot(n_atoms, pairs)
+    )

@@ -509,7 +509,7 @@ def test_final_staging_cleanup_failure_is_not_reported_as_success(
 
     monkeypatch.setattr(Path, "replace", fail_publication)
     earlier_dir = tmp_path / "earlier-error"
-    with pytest.raises(OSError, match="earlier publication failure"):
+    with pytest.raises(OSError, match="earlier publication failure") as raised:
         grow_vp_trajectory(
             config=config,
             reader=_Reader(config.run.frame_ids, has_forces=None),
@@ -517,5 +517,9 @@ def test_final_staging_cleanup_failure_is_not_reported_as_success(
             reference_topology=tmp_path / "source.data",
             comm=None,
         )
+    assert any(
+        "injected final staging cleanup failure" in note
+        for note in raised.value.__notes__
+    )
     assert not (earlier_dir / "manifest.json").exists()
     assert (earlier_dir / ".vp-growth-stage").is_dir()

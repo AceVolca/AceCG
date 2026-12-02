@@ -1,6 +1,6 @@
 """Unified interaction key type."""
 from __future__ import annotations
-from typing import Any, Mapping, NamedTuple, Tuple, Optional
+from typing import Any, Mapping, NamedTuple, Tuple
 
 """
 WRITTEN BY HUMAN DEVELOPER, DO NOT DELETE AT ALL COSTS.

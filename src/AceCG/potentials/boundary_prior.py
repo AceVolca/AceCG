@@ -10,11 +10,46 @@ import numpy as np
 from ..configs.energy_mask import normalize_energy_mask_spec
 from ..topology.forcefield import Forcefield
 from ..topology.types import InteractionKey
-from .base import BasePotential, potential_bounds, potential_mask
+from .base import BasePotential
+
+
+class _FromBase:
+    """Class attribute read from, and assigned to, the wrapped ``base`` potential.
+
+    It lives on the class, so instance state stays ``__dict__``-only and
+    pickling/deepcopy for MPI ranks are unaffected.
+    """
+
+    def __set_name__(self, owner, name: str) -> None:
+        self.name = name
+
+    def __get__(self, obj, objtype=None):
+        return self if obj is None else getattr(obj.base, self.name)
+
+    def __set__(self, obj, value) -> None:
+        setattr(obj.base, self.name, value)
 
 
 class BoundaryPriorPotential(BasePotential):
-    """Potential wrapper that adds fixed endpoint behavior outside support."""
+    """Potential wrapper that adds fixed endpoint behavior outside support.
+
+    Parameters and their metadata belong to ``base``; the prior only changes
+    coordinate-space evaluation below ``lower`` / above ``upper``.
+    """
+
+    n_params = _FromBase()
+    get_params = _FromBase()
+    set_params = _FromBase()
+    param_names = _FromBase()
+    dparam_names = _FromBase()
+    d2param_names = _FromBase()
+    df_dparam_names = _FromBase()
+    d2param_dr_names = _FromBase()
+    is_param_linear = _FromBase()
+    param_mask = _FromBase()
+    param_bounds = _FromBase()
+    metadata_version = _FromBase()
+    _bump_metadata_version = _FromBase()
 
     def __init__(
         self,
@@ -27,7 +62,7 @@ class BoundaryPriorPotential(BasePotential):
         pair_strength: float = 50.0,
         wall_k_min: float = 1.0,
     ) -> None:
-        super().__init__(bonded=getattr(base, "bonded", False))
+        super().__init__(bonded=base.bonded)
         self.base = base
         self.style = str(style).strip().lower()
         self.lower = None if lower is None else float(lower)
@@ -43,77 +78,6 @@ class BoundaryPriorPotential(BasePotential):
             raise ValueError("wall_k_min must be positive.")
         self._lower_k = self._estimate_wall_k(self.lower, side="lower")
         self._upper_k = self._estimate_wall_k(self.upper, side="upper")
-
-    def n_params(self) -> int:
-        return self.base.n_params()
-
-    def get_params(self) -> np.ndarray:
-        return self.base.get_params()
-
-    def set_params(self, new_params: np.ndarray):
-        self.base.set_params(new_params)
-
-    def param_names(self) -> list[str]:
-        return self.base.param_names()
-
-    def dparam_names(self) -> list[str]:
-        return self.base.dparam_names()
-
-    def d2param_names(self) -> list[list[str]]:
-        return self.base.d2param_names()
-
-    def df_dparam_names(self) -> list[str]:
-        return self.base.df_dparam_names()
-
-    def d2param_dr_names(self) -> list[list[str]]:
-        return self.base.d2param_dr_names()
-
-    def is_param_linear(self) -> np.ndarray:
-        return self.base.is_param_linear()
-
-    @property
-    def metadata_version(self) -> int:
-        """Metadata version for wrapper-local state plus the owned base potential."""
-        return int(super().metadata_version) + int(self._base_metadata_version() or 0)
-
-    @property
-    def param_mask(self) -> np.ndarray:
-        """Forward optimizer-active parameter mask to the wrapped potential."""
-        return potential_mask(self.base)
-
-    @param_mask.setter
-    def param_mask(self, mask: np.ndarray) -> None:
-        mask_arr = np.asarray(mask, dtype=bool).reshape(-1)
-        n_params = self.n_params()
-        if mask_arr.shape != (n_params,):
-            raise ValueError(f"param_mask shape must be ({n_params},), got {mask_arr.shape}")
-        before = self._base_metadata_version()
-        self.base.param_mask = mask_arr.copy()
-        self._bump_base_metadata_version_if_unchanged(before)
-        self._bump_metadata_version()
-
-    @property
-    def param_bounds(self) -> tuple[np.ndarray, np.ndarray]:
-        """Forward parameter bounds to the wrapped potential."""
-        return potential_bounds(self.base)
-
-    @param_bounds.setter
-    def param_bounds(self, bounds: tuple[np.ndarray, np.ndarray]) -> None:
-        lb, ub = bounds
-        lb_arr = np.asarray(lb, dtype=float).reshape(-1)
-        ub_arr = np.asarray(ub, dtype=float).reshape(-1)
-        n_params = self.n_params()
-        if lb_arr.shape != (n_params,) or ub_arr.shape != (n_params,):
-            raise ValueError(
-                f"param_bounds shape must be ({n_params},), "
-                f"got lb={lb_arr.shape}, ub={ub_arr.shape}"
-            )
-        if np.any(lb_arr > ub_arr):
-            raise ValueError("param_bounds lower entries cannot exceed upper entries.")
-        before = self._base_metadata_version()
-        self.base.param_bounds = (lb_arr.copy(), ub_arr.copy())
-        self._bump_base_metadata_version_if_unchanged(before)
-        self._bump_metadata_version()
 
     def value(self, r: np.ndarray) -> np.ndarray:
         raw = np.asarray(r, dtype=float)
@@ -149,7 +113,9 @@ class BoundaryPriorPotential(BasePotential):
         return np.where(active[..., None], grad, 0.0)
 
     def force_grad(self, r: np.ndarray) -> np.ndarray:
-        grad = np.asarray(self.base.force_grad(r), dtype=float).copy()
+        grad = self.base.force_grad(r)
+        # B-spline bases return a sparse design matrix for 1-D input.
+        grad = np.asarray(grad.toarray() if hasattr(grad, "toarray") else grad, dtype=float)
         active = self._trainable_coordinate_mask(np.asarray(r, dtype=float))
         return np.where(active[..., None], grad, 0.0)
 
@@ -269,24 +235,6 @@ class BoundaryPriorPotential(BasePotential):
 
     def _base_force_at(self, coord: float) -> float:
         return float(np.asarray(self.base.force(np.asarray([coord], dtype=float))).reshape(-1)[0])
-
-    def _base_metadata_version(self) -> int | None:
-        version = getattr(self.base, "metadata_version", None)
-        if callable(version):
-            version = version()
-        if version is None:
-            version = getattr(self.base, "_metadata_version", None)
-        return None if version is None else int(version)
-
-    def _bump_base_metadata_version_if_unchanged(self, before: int | None) -> None:
-        if before is None:
-            return
-        after = self._base_metadata_version()
-        if after != before:
-            return
-        bump = getattr(self.base, "_bump_metadata_version", None)
-        if callable(bump):
-            bump()
 
 
 def apply_boundary_prior(

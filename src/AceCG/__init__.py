@@ -36,7 +36,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ReadLmpFF": (".io.forcefield", "ReadLmpFF"),
     "ReadLmpFFBounds": (".io.forcefield", "ReadLmpFFBounds"),
     "ReadLmpFFMask": (".io.forcefield", "ReadLmpFFMask"),
-    "write_lammps_table": (".io.forcefield", "write_lammps_table"),
+    "write_lammps_table": (".io.tables", "write_lammps_table"),
     "WriteLmpFF": (".io.forcefield", "WriteLmpFF"),
     # Compute
     "build_default_engine": (".compute.mpi_engine", "build_default_engine"),

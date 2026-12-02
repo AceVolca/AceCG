@@ -20,7 +20,6 @@ optimizer = adamw weight_decay=1e-5
 lr = 1.0e-3
 seed = 20260502
 n_epochs = 100
-convergence_tol = 0.0
 temperature = 300.0
 output_dir = ../results/dsm/dopc_noisy_dsm
 

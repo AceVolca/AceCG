@@ -57,10 +57,7 @@ def boundary_prior_spec_from_config(config: ACGConfig) -> dict[str, Any]:
             "Set training.boundary_prior or training.boundary_prior_path for "
             "the boundary-prior workflow."
         )
-    path = Path(str(raw_path))
-    if config.path is not None and not path.is_absolute():
-        path = config.path.parent / path
-    return read_boundary_summary(path)
+    return read_boundary_summary(_resolve_config_path(config, str(raw_path)))
 
 
 def run_boundary_prior(config: ACGConfig) -> dict[str, Any]:
@@ -146,6 +143,7 @@ def _optional_markdown_float(value: str) -> float | None:
 
 
 def _resolve_config_path(config: ACGConfig, value: Any) -> Optional[Path]:
+    """Resolve a config path against the config file's directory (else the cwd)."""
     base = config.path.parent if config.path is not None else Path.cwd()
     return resolve_config_path(value, base)
 

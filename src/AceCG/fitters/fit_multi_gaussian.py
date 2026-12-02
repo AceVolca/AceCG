@@ -4,7 +4,7 @@ from typing import Dict, Optional
 import numpy as np
 from scipy.optimize import least_squares
 
-from .base import BaseTableFitter, TABLE_FITTERS
+from .base import BaseTableFitter
 from ..potentials.multi_gaussian import MultiGaussianPotential
 from ..io.tables import parse_lammps_table
 from .utils import ( # fitting utils
@@ -103,10 +103,6 @@ class MultiGaussianTableFitter(BaseTableFitter):
             if not hasattr(self.cfg, k):
                 raise AttributeError(f"Unknown MultiGaussianConfig field '{k}'")
             setattr(self.cfg, k, v)
-
-    def profile_name(self) -> str:
-        """Return this fitter's registry profile name."""
-        return "multigaussian"
 
     def fit(
         self,
@@ -220,6 +216,3 @@ class MultiGaussianTableFitter(BaseTableFitter):
 
         pot = MultiGaussianPotential(typ1, typ2, n_gauss=n_gauss, cutoff=float(np.max(r)), init_params=p_opt)
         return pot
-
-# register
-TABLE_FITTERS.register("multigaussian", lambda **kw: MultiGaussianTableFitter(**kw))

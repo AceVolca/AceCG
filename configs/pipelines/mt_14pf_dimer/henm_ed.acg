@@ -1,0 +1,28 @@
+# HeteroENM of the 40-site tubulin dimer. The AA trajectory is fitted onto its
+# average structure, so the CG frames are whole and aligned.
+[henm_input]
+trajectory_files = ["../../../experiments/prod/mt_14pf_dimer_REPLACE/results/cg_dimer/ed/dimer_40site.xtc"]
+topology = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/cg_dimer/ed/dimer_40site.data
+trajectory_format = XTC
+topology_format = DATA
+start = 0
+every = 1
+n_frames = 0
+temperature = 310.0
+cutoffs = [25.0, 30.0, 35.0, 40.0, 45.0, 50.0]
+
+[henm_fit]
+# Projected Newton on log k at the fixed average structure; the fit is unique.
+# The 40-site dimer fits converge in 17-25 iterations (about 0.1 s per fit);
+# converged means every free edge matches its reference variance to 1e-6
+# relative.
+initial_spring = 2.0
+minimum_spring = 0.002
+maximum_spring = 2000.0
+max_iterations = 200
+fluctuation_tolerance = 1e-6
+max_spring_ratio = 10.0
+
+[henm_output]
+output_dir = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/henm/ed
+overwrite = false

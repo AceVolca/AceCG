@@ -5,7 +5,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from scipy.optimize import lsq_linear
 
-from .base import BaseTableFitter, TABLE_FITTERS
+from .base import BaseTableFitter
 from ..potentials.bspline import BSplinePotential
 from ..potentials.dihedral_bspline import DihedralBSplinePotential
 from ..io.tables import parse_lammps_table, read_lammps_table_section
@@ -116,10 +116,6 @@ class BSplineTableFitter(BaseTableFitter):
                 raise AttributeError(f"Unknown BSplineConfig field '{k}'")
             setattr(self.cfg, k, v)
 
-    def profile_name(self) -> str:
-        """Return this fitter's registry profile name."""
-        return "bspline"
-
     def fit(
         self,
         table_path: str,
@@ -217,10 +213,6 @@ class BSplineTableFitter(BaseTableFitter):
         )
 
 
-# register
-TABLE_FITTERS.register("bspline", lambda **kw: BSplineTableFitter(**kw))
-
-
 @dataclass
 class DihedralBSplineConfig:
     """Configuration for fitting a signed dihedral table."""
@@ -248,9 +240,6 @@ class DihedralBSplineTableFitter(BaseTableFitter):
                     f"Unknown DihedralBSplineConfig field {key!r}"
                 )
             setattr(self.cfg, key, value)
-
-    def profile_name(self) -> str:
-        return "dihedral_bspline"
 
     def fit(
         self,
@@ -320,9 +309,3 @@ class DihedralBSplineTableFitter(BaseTableFitter):
         )
         potential.set_params(coefficients)
         return potential
-
-
-TABLE_FITTERS.register(
-    "dihedral_bspline",
-    lambda **kw: DihedralBSplineTableFitter(**kw),
-)

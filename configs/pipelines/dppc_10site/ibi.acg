@@ -1,0 +1,57 @@
+# Ten-site DPPC IBI from the acg-ib forcefield (IB/IBI stress branch), sampled
+# with the REM LAMMPS input and reusing the IB target distributions.
+
+[system]
+topology_file = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.data
+forcefield_path = ../../../experiments/prod/dppc_10site_REPLACE/results/ib/ff/system.settings
+pair_style = hybrid table
+cutoff = 15.0
+exclude = 100
+type_names = {1: "NC3", 2: "PO4", 3: "GL1", 4: "GL2", 5: "C1", 6: "C2", 7: "C3"}
+table_fit = bspline
+table_fit_overrides = {"pair": {"n_coeffs": 24}, "bond": {"n_coeffs": 12}, "angle": {"n_coeffs": 24}, "dihedral": {"n_coeffs": 36, "boundary_mode": "periodic", "minimum": -180.0, "maximum": 180.0}}
+
+[training]
+method = ibi
+lr = 0.2
+seed = 30847
+n_epochs = 50
+start_epoch = 0
+temperature = 300.0
+output_dir = ../../../experiments/prod/dppc_10site_REPLACE/results/ibi
+
+[sampling]
+sim_backend = lammps
+input = ../../../experiments/prod/dppc_10site_REPLACE/results/rem/system/in.rem.lmp
+engine_command = lmp
+init_config_pool = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.data
+replay_mode = off
+trajectory_format = XTC
+ncores = 48
+archive_trajectory = false
+sim_var = {"SEED_VEL": "32481", "SEED_LANG": "2535"}
+
+[scheduler]
+python_exe = python
+mpi_family = auto
+task_timeout = 7200
+
+[aa_ref]
+all_atom_data_path = ../../../experiments/prod/dppc_10site_REPLACE/results/ib/aa_precompute/aa_distributions.pkl
+ref_type_names = {1: "NC3", 2: "PO4", 3: "GL1", 4: "GL2", 5: "C1", 6: "C2", 7: "C3"}
+
+[ibi]
+pair_r_min = 2.5
+bond_r_min = 2.0
+r_max = 15.0
+nbins_pair = 250
+nbins_bond = 650
+nbins_angle = 180
+nbins_dihedral = 180
+smoothing_window = 9
+smoothing_order = 3
+taper_bins = 10
+minimum_support_fraction = 0.9
+consecutive_iterations = 3
+weighted_rms_tolerance = 0.05
+update_rms_tolerance = 0.02

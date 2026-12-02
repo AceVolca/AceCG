@@ -8,7 +8,6 @@ MPI engine, and updates the forcefield via ``CDREMTrainerAnalytic``.
 from __future__ import annotations
 
 import pickle
-import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -80,74 +79,23 @@ class CDREMWorkflow(SamplingWorkflow):
 
     # ── FF copy helper ──────────────────────────────────────────
 
-    def _copy_ff_to_run(self, ff_dir: Path, run_dir: Path) -> None:
-        """Copy forcefield bundle (table files + settings) to a replica dir.
-
-        Skips ``.pkl`` snapshots — those are consumed by the MPI engine via
-        the ``forcefield_path`` key in post_spec, not by LAMMPS.
-        """
-        for src in ff_dir.rglob("*"):
-            if src.is_file() and src.suffix != ".pkl":
-                dst = run_dir / src.relative_to(ff_dir)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-
     # ── task-spec builders ──────────────────────────────────────
 
-    def _build_xz_task(
-        self,
-        plan: ReplicaPlan,
-        ff_snapshot_path: Path,
-    ) -> TaskSpec:
-        """Build a ``TaskSpec`` for the single free-CG xz replica."""
-        cfg = self.config
-        xz_cpu, xz_min, xz_pref = self._elastic_core_bounds(
-            cfg.sampling.ncores,
-        )
+    def _build_cdrem_xz_task(self, plan: ReplicaPlan, ff_snapshot_path: Path) -> TaskSpec:
+        """The single free-CG xz replica, post-processed with the REM reducer."""
         need_hessian = bool(
-            self.trainer.optimizer_accepts_hessian() or cfg.training.need_hessian
+            self.trainer.optimizer_accepts_hessian() or self.config.training.need_hessian
         )
-        trajectory_relpath = str(plan.trajectory_path.relative_to(plan.run_dir))
-
-        post_spec: Dict[str, Any] = {
-            "work_dir": str(plan.run_dir),
-            "forcefield_path": str(ff_snapshot_path),
-            "topology": str(self._resolve_config_path(cfg.system.topology_file)),
-            "trajectory": str(plan.trajectory_path),
-            "exclude_bonded": cfg.system.exclude_bonded,
-            "exclude_option": cfg.system.exclude_option,
-            "cutoff": cfg.system.cutoff,
-            "steps": [
-                {
-                    "step_mode": "cdrem",   # canonicalizes to "rem" in reducer
-                    "need_hessian": need_hessian,
-                    "output_file": "result.pkl",
-                }
-            ],
+        step: Dict[str, Any] = {
+            "step_mode": "cdrem",   # canonicalizes to "rem" in reducer
+            "need_hessian": need_hessian,
+            "output_file": "result.pkl",
         }
-        self._apply_rem_statistics_options(post_spec["steps"][0])
-        if cfg.system.type_names is not None:
-            post_spec["atom_type_name_aliases"] = cfg.system.type_names
-        if cfg.vp is not None:
-            post_spec["vp_names"] = list(cfg.vp.vp_names)
-        self._apply_sampling_trajectory_format(post_spec, plan)
-
-        return TaskSpec(
-            task_class="xz",
-            frame_id=None,                         # xz: no conditioning frame
-            run_dir=str(plan.run_dir.resolve()),
-            cpu_cores=xz_cpu,
-            min_cores=xz_min,
-            preferred_cores=xz_pref,
-            sim_input=plan.input_script_path.name,
-            sim_backend=cfg.sampling.sim_backend,
-            sim_log="sim.log",                     # default LAMMPS log name
-            post_spec=post_spec,
-            post_exec={"mode": "mpi"},
-            sim_var=dict(cfg.sampling.sim_var),
-            archive_trajectory=False,              # trajectories cleaned by sampler
-            trajectory_files=[trajectory_relpath],
-            single_host_only=False,
+        self._apply_rem_statistics_options(step)
+        return self._build_xz_task(
+            plan,
+            self._sampled_post_spec(plan, ff_snapshot_path, step),
+            archive_trajectory=False,  # trajectories cleaned by sampler
         )
 
     def _build_zbx_task(
@@ -164,29 +112,13 @@ class CDREMWorkflow(SamplingWorkflow):
             self.trainer.optimizer_accepts_hessian() or cfg.training.need_hessian
         )
         trajectory_relpath = str(plan.trajectory_path.relative_to(plan.run_dir))
-
-        post_spec: Dict[str, Any] = {
-            "work_dir": str(plan.run_dir),
-            "forcefield_path": str(ff_snapshot_path),
-            "topology": str(self._resolve_config_path(cfg.system.topology_file)),
-            "trajectory": str(plan.trajectory_path),
-            "exclude_bonded": cfg.system.exclude_bonded,
-            "exclude_option": cfg.system.exclude_option,
-            "cutoff": cfg.system.cutoff,
-            "steps": [
-                {
-                    "step_mode": "cdrem",   # canonicalizes to "rem" in reducer
-                    "need_hessian": need_hessian,
-                    "output_file": "result.pkl",
-                }
-            ],
+        step: Dict[str, Any] = {
+            "step_mode": "cdrem",   # canonicalizes to "rem" in reducer
+            "need_hessian": need_hessian,
+            "output_file": "result.pkl",
         }
-        self._apply_rem_statistics_options(post_spec["steps"][0])
-        if cfg.system.type_names is not None:
-            post_spec["atom_type_name_aliases"] = cfg.system.type_names
-        if cfg.vp is not None:
-            post_spec["vp_names"] = list(cfg.vp.vp_names)
-        self._apply_sampling_trajectory_format(post_spec, plan)
+        self._apply_rem_statistics_options(step)
+        post_spec = self._sampled_post_spec(plan, ff_snapshot_path, step)
 
         return TaskSpec(
             task_class="zbx",
@@ -325,20 +257,7 @@ class CDREMWorkflow(SamplingWorkflow):
         pending_validation_epoch: Optional[int] = None
 
         if start_epoch > 0:
-            prev_ff_dir = (
-                self.output_dir / f"iter_{start_epoch - 1:04d}" / "ff"
-            )
-            prev_snapshot = prev_ff_dir / "workflow_checkpoint.pkl"
-            if not prev_snapshot.exists():
-                raise FileNotFoundError(
-                    f"Cannot resume from epoch {start_epoch}: "
-                    f"checkpoint {prev_snapshot} not found."
-                )
-            self._load_workflow_checkpoint(prev_ff_dir)
-            self.trainer = self._build_trainer()
-            logger.info(
-                "Resuming from epoch %d (loaded %s)", start_epoch, prev_snapshot,
-            )
+            self._resume(start_epoch)
             if (
                 self._validation_enabled()
                 and start_epoch < n_epochs
@@ -364,7 +283,7 @@ class CDREMWorkflow(SamplingWorkflow):
                 n_runs=1,
             )
             xz_plan = xz_state.replica_plans[0]
-            self._copy_ff_to_run(ff_dir, xz_plan.run_dir)
+            self._copy_forcefield_bundle_to_run(ff_dir, xz_plan.run_dir)
 
             # ── Phase 3: stage zbx replicas (K conditioned) ─────
             zbx_dir = iter_dir / "zbx"
@@ -374,10 +293,10 @@ class CDREMWorkflow(SamplingWorkflow):
                 n_runs=K,
             )
             for plan in zbx_state.replica_plans:
-                self._copy_ff_to_run(ff_dir, plan.run_dir)
+                self._copy_forcefield_bundle_to_run(ff_dir, plan.run_dir)
 
             # ── Phase 4: build task specs ────────────────────────
-            xz_task = self._build_xz_task(xz_plan, ff_snapshot_path)
+            xz_task = self._build_cdrem_xz_task(xz_plan, ff_snapshot_path)
             zbx_tasks = [
                 self._build_zbx_task(plan, ff_snapshot_path)
                 for plan in zbx_state.replica_plans
@@ -409,16 +328,18 @@ class CDREMWorkflow(SamplingWorkflow):
             step_out = self.trainer.step(batch, apply_update=True)
             self.forcefield.update_params(self.trainer.get_params())
             results.append(step_out)
+            grad_norm = float(np.linalg.norm(step_out["grad"]))
+            self.scalar_log.add_scalar("CDREM/grad_norm", grad_norm, epoch)
+            self.scalar_log.add_scalar("CDREM/successful_zbx", iter_result.succeeded_zbx, epoch)
             logger.info(
                 "Epoch %d: grad_norm=%.6g  n_zbx=%d",
                 epoch,
-                float(np.linalg.norm(step_out["grad"])),
+                grad_norm,
                 iter_result.succeeded_zbx,
             )
 
             # ── Phase 7: sampler cleanup ─────────────────────────
             self.sampler.clean_epoch(xz_state)
-            self._snapshot_optimizer(ff_dir)
             self._write_workflow_checkpoint(ff_dir)
             if (
                 self._validation_enabled()
@@ -427,6 +348,7 @@ class CDREMWorkflow(SamplingWorkflow):
             ):
                 pending_validation_epoch = epoch
 
+        self._write_final_forcefield()
         if self._validation_enabled():
             self._run_validation_blocking(
                 label="final",

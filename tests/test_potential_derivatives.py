@@ -412,7 +412,6 @@ def test_soft_cutoff_is_an_optimizable_parameter_with_named_derivatives():
     numeric_cutoff_second[:] = (cutoff_plus - cutoff_minus) / (2.0 * step)
 
     assert np.allclose(potential.dAdrc(r), numeric_mixed, atol=1.0e-6, rtol=1.0e-5)
-    assert np.allclose(potential.dA_drc(r), potential.dAdrc(r))
     assert np.allclose(potential.drc_2(r), numeric_cutoff_second, atol=1.0e-5, rtol=1.0e-4)
 
 

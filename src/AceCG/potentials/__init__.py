@@ -10,12 +10,12 @@ from .gated import (
     wrap_forcefield_with_L0_gates,
 )
 from .gaussian import GaussianPotential
-from .harmonic import HarmonicPotential
+from .harmonic import AsymmetricHarmonicPotential, HarmonicPotential
 from .lennardjones import LennardJonesPotential
 from .lennardjones96 import LennardJones96Potential
 from .lennardjones_soft import LennardJonesSoftPotential
 from .multi_gaussian import MultiGaussianPotential
-from .soft import SoftPotential
+from .soft import SoftPotential, TruncatedQuadraticPotential
 from .srlrgaussian import SRLRGaussianPotential
 from .unnormalized_multi_gaussian import UnnormalizedMultiGaussianPotential
 

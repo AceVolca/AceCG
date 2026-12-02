@@ -14,6 +14,17 @@ examples.
   under `configs/`.
 
 ## Current Templates
+
+Production pipelines are grouped by physical system; `pipelines/README.md`
+says which source data they need and how to run them:
+
+- `pipelines/mt_14pf_dimer/`: per-subunit ED/KMC, dimer map composition,
+  40-site dimer trajmap, and HeteroENM
+- `pipelines/water_1site/`: inverse Boltzmann and IBI
+- `pipelines/dppc_10site/`: AA trajmap/forcemap, FM, REM, VP growth, and CD-REM
+
+The general templates below remain valid AceCG development references:
+
 - `templates/fm_prod.acg`: DOPC force matching template
 - `templates/fm_noisy_prod.acg`: DOPC force matching template with
   coordinate-only AA-reference noise enabled

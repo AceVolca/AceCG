@@ -341,7 +341,7 @@ class BaseSampler:
             read_data_target=run_dir / Path(si.init_data_path),
             trajectory_path=run_dir / Path(si.trajectory_path),
             write_data_path=(run_dir / Path(si.checkpoint_path)) if si.checkpoint_path else None,
-            trajectory_format=getattr(si, "trajectory_format", None),
+            trajectory_format=si.trajectory_format,
             init_force_path=force_path,
         )
 

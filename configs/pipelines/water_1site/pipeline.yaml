@@ -1,0 +1,41 @@
+system: water_1site
+purpose: [inverse_boltzmann, IBI]
+run_root: experiments/prod/water_ibi_REPLACE
+stages:
+  - id: validate_sources
+    needs: []
+    command: >-
+      python scripts/validate_pipeline_inputs.py
+      configs/pipelines/water_1site/pipeline.yaml
+      --output RUN_ROOT/results/source_validation.json
+    checks: [512_sites, SL_type, reference_box, finite_coordinates]
+    outputs: [results/source_validation.json]
+  - id: inverse_boltzmann
+    needs: [validate_sources]
+    command: acg-ib configs/pipelines/water_1site/ib.acg
+    contract: >-
+      one distributed RDF pass over the reference trajectory (2.375-7.0 A, 93 bins),
+      then a least-squares fit of the SL-SL force basis (52 B-spline coefficients
+      on the 1.8-7.005 A template grid) with a 75 kcal/mol/A core wall
+    outputs: [results/ib/aa_precompute/aa_distributions.pkl, results/ib/ff/water.settings]
+  - id: iterative_sampling
+    needs: [inverse_boltzmann]
+    command: acg-ibi configs/pipelines/water_1site/ibi.acg
+    maximum_epochs: 50
+    temperature_kelvin: 298.15
+    damping: 0.2
+    timestep_fs: 5
+    equilibration_ns: 1
+    production_ns: 1
+    outputs: [results/ibi/final_ff/water.settings]
+  - id: convergence
+    needs: [iterative_sampling]
+    consecutive_iterations: 3
+    gates:
+      relative_weighted_rms_rdf_max: 0.05
+      rms_potential_update_kcal_mol_max: 0.02
+      support_overlap_min: 0.95
+resources:
+  nodes: 1
+  ncores: 48
+  environment: acg

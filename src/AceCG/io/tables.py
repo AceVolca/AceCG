@@ -10,7 +10,6 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..topology.types import InteractionKey
 from ..topology.forcefield import Forcefield
 
 
@@ -816,7 +815,7 @@ def export_tables(
     *,
     table_payload: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """Export forcefield tables and return a manifest.
+    """Write forcefield tables to ``outdir`` and describe what was written.
 
     Parameters
     ----------
@@ -833,7 +832,8 @@ def export_tables(
     Returns
     -------
     dict
-        Manifest containing per-table metadata and written file paths.
+        ``{"tables": {stem: entry}}``; each entry is the table's metadata
+        (everything but the ``r``/``V``/``F`` arrays) plus its written ``file``.
     """
     if table_payload is None:
         table_payload = build_forcefield_tables(cfg=cfg, forcefield=forcefield)
@@ -863,12 +863,12 @@ def export_tables(
         )
         written[str(stem)] = str(table_file)
 
-    manifest: Dict[str, Any] = {"tables": {}}
+    exported: Dict[str, Any] = {"tables": {}}
     for stem, item in tables_raw.items():
         entry = {k: v for k, v in dict(item).items() if k not in {"r", "V", "F"}}
         entry["file"] = str(written[str(stem)])
-        manifest["tables"][str(stem)] = entry
-    return manifest
+        exported["tables"][str(stem)] = entry
+    return exported
 
 
 def compare_table_files(
@@ -919,59 +919,6 @@ def compare_table_files(
         "eq_candidate": float(eq_c),
         "abs_dEQ": float(abs(eq_c - eq_r)),
     }
-
-
-def _interaction_table_filename(style: str, types: Sequence[str]) -> str:
-    style_key = str(style).lower()
-    labels = tuple(str(item) for item in types)
-    if style_key == "pair":
-        return f"Pair_{labels[0]}-{labels[1]}.table"
-    if style_key == "bond":
-        return f"{labels[0]}_{labels[1]}_bon.table"
-    if style_key == "angle":
-        return f"{labels[0]}_{labels[1]}_{labels[2]}_ang.table"
-    if style_key == "dihedral":
-        return f"{'_'.join(labels)}_dih.table"
-    raise ValueError(f"Unsupported interaction style {style!r}")
-
-
-def _table_name(style: str, types: Sequence[str]) -> str:
-    filename = _interaction_table_filename(style, types)
-    return filename[:-6] if filename.endswith(".table") else filename
-
-
-def _baseline_pair_table_keyword(types: Sequence[str]) -> str:
-    labels = tuple(str(item) for item in types)
-    return f"{labels[0]}_{labels[1]}"
-
-
-def _extend_table_constant_force_tail(
-    x: np.ndarray,
-    value: np.ndarray,
-    force: np.ndarray,
-    *,
-    max_value: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    grid = np.asarray(x, dtype=np.float64).copy()
-    energy = np.asarray(value, dtype=np.float64).copy()
-    grad = np.asarray(force, dtype=np.float64).copy()
-    if grid.size == 0 or float(grid[-1]) >= float(max_value):
-        return grid, energy, grad
-    if grid.size < 2:
-        raise ValueError("table grid must have at least two points to extend its tail")
-    step = float(np.median(np.diff(grid)))
-    if not np.isfinite(step) or step <= 0.0:
-        raise ValueError("table grid must be strictly increasing")
-    extension = np.arange(float(grid[-1]) + step, float(max_value) + 0.5 * step, step, dtype=np.float64)
-    if extension.size == 0:
-        return grid, energy, grad
-    tail_force = np.full_like(extension, float(grad[-1]), dtype=np.float64)
-    tail_energy = float(energy[-1]) - float(grad[-1]) * (extension - float(grid[-1]))
-    return (
-        np.concatenate([grid, extension]),
-        np.concatenate([energy, tail_energy]),
-        np.concatenate([grad, tail_force]),
-    )
 
 
 __all__ = [

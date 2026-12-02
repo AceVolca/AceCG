@@ -1,0 +1,38 @@
+[aa_ref]
+trajectory_files = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.trr
+trajectory_format = TRR
+ref_topo = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.data
+ref_topo_type_names = {1: "NC3", 2: "PO4", 3: "GL1", 4: "GL2", 5: "C1", 6: "C2", 7: "C3"}
+skip_frames = 0
+every = 1
+n_frames = 0
+include_forces = false
+
+[vp]
+output_dir = ../../../experiments/prod/dppc_10site_REPLACE/results/vp_growth
+frame_ids = all
+orientation_seed_base = 30221
+latent_settings_name = latent.settings
+table_points = 3000
+table_rmin = 0.01
+table_rmax = 15.0
+selection = resname DPPC
+atomtype_order = front
+clash_max_passes = 12
+clash_min_distance = 1.0
+overwrite = false
+
+[vp_atoms]
+VP = 72.0
+
+[vp_bonds]
+VP-NC3 = asymmetric_harmonic k_inner=5.0 k_outer=2.0 r0=2.0 astable=yes
+
+[vp_angles]
+VP-NC3-PO4 = harmonic k=1.0 theta0=135.0
+
+[vp_dihedrals]
+VP-NC3-PO4-GL1 = table/cut file=VP_NC3_PO4_GL1_dih.table keyword=VP_NC3_PO4_GL1_dih k=1.0 theta_on=170.0 theta_off=180.0
+
+[vp_pairs]
+default = quadratic_repulsion A=2.0 cutoff=4.0 astable=yes

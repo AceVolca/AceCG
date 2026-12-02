@@ -579,6 +579,43 @@ def test_readlmpff_bspline_bond_table_ignores_cutoff_anchor(tmp_path):
     assert force[-1] < -8.0
 
 
+def test_readlmpff_table_fit_overrides_set_basis_size_per_interaction_style(tmp_path):
+    """Common fitter options apply to every style; nested ones only to theirs."""
+    _write_pair_table(tmp_path / "AB_pair.table", k=10.0, r0=3.0, n=100)
+    _write_bond_table(tmp_path / "AB_bond.table", k=10.0, r0=2.0, n=120)
+    settings_file = tmp_path / "settings.lmp"
+    settings_file.write_text(
+        "pair_coeff A B AB_pair.table PAIR_AB\n"
+        "bond_coeff 1 table AB_bond.table BOND_AB\n",
+        encoding="utf-8",
+    )
+    topology_arrays = SimpleNamespace(
+        atom_type_code_to_name={},
+        bond_type_id_to_key={0: InteractionKey.bond("A", "B")},
+        angle_type_id_to_key={},
+        dihedral_type_id_to_key={},
+        key_to_bonded_type_id={InteractionKey.bond("A", "B"): 0},
+    )
+
+    result = ReadLmpFF(
+        str(settings_file),
+        "table",
+        table_fit="bspline",
+        table_fit_overrides={
+            "degree": 3,
+            "pair": {"n_coeffs": 14},
+            "bond": {"n_coeffs": 9},
+        },
+        topology_arrays=topology_arrays,
+    )
+
+    pair = result[InteractionKey.pair("A", "B")][0]
+    bond = result[InteractionKey.bond("A", "B")][0]
+    assert isinstance(pair, BSplinePotential) and isinstance(bond, BSplinePotential)
+    assert (pair.degree, pair.n_params()) == (3, 14)
+    assert (bond.degree, bond.n_params()) == (3, 9)
+
+
 def test_readlmpff_translates_numeric_pair_codes_with_gaps(tmp_path):
     table_file = tmp_path / "AB_pair.table"
     settings_file = tmp_path / "settings_numeric_pair.lmp"

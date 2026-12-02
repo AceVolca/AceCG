@@ -24,15 +24,16 @@ Pipeline
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ..configs.vp_config import VPConfig, VPInteractionDef
 from ..potentials import POTENTIAL_REGISTRY
 from ..potentials.base import BasePotential
-from ..potentials.harmonic import HarmonicPotential
+from ..potentials.harmonic import AsymmetricHarmonicPotential, HarmonicPotential
 from ..potentials.multi_gaussian import MultiGaussianPotential
+from ..potentials.soft import TruncatedQuadraticPotential
 from ..topology.forcefield import Forcefield
 from ..topology.types import InteractionKey
 from ..topology.vpgrower import VPTopologyTemplate
@@ -60,9 +61,19 @@ def build_vp_forcefield(vp_config: VPConfig, template: VPTopologyTemplate) -> Fo
 
     # Bonds — HarmonicPotential only (per §A4).
     for spec in template.vp_bond_specs:
-        ff[InteractionKey.bond(spec.vp_name, spec.carrier_name)] = [
-            HarmonicPotential(spec.vp_name, spec.carrier_name, spec.k, spec.r0, scale=1.0)
-        ]
+        if spec.k_outer is None:
+            potential = HarmonicPotential(
+                spec.vp_name, spec.carrier_name, spec.k, spec.r0, scale=1.0
+            )
+        else:
+            potential = AsymmetricHarmonicPotential(
+                spec.vp_name,
+                spec.carrier_name,
+                spec.k,
+                spec.k_outer,
+                spec.r0,
+            )
+        ff[InteractionKey.bond(spec.vp_name, spec.carrier_name)] = [potential]
 
     # Angles — HarmonicPotential with scale=(π/180)² (§A4).
     scale_angle = (np.pi / 180.0) ** 2
@@ -141,6 +152,11 @@ def vp_forcefield_inventory(
         seen_angle_ids.add(tid)
         if spec.astable:
             names.append(f"{interaction_table_stem('angle', spec.labels)}.table")
+    for _, spec in _vp_dihedral_tid_spec_pairs(template):
+        if spec.pot_style not in {"table", "table/cut"}:
+            continue
+        default_name = f"{interaction_table_stem('dihedral', spec.labels)}.table"
+        names.append(str(spec.pot_kwargs.get("file", default_name)))
     return tuple(names)
 
 
@@ -247,7 +263,10 @@ def render_vp_latent_template(
     # we instead freeze the user-supplied numbers into the template so
     # they pass through unchanged.
     for tid, spec in _vp_dihedral_tid_spec_pairs(template):
-        lines.append(_render_dihedral_coeff(tid, spec))
+        table_filename = None
+        if spec.pot_style in {"table", "table/cut"}:
+            table_filename = next(table_names)
+        lines.append(_render_dihedral_coeff(tid, spec, table_filename=table_filename))
 
     return "\n".join(lines) + "\n"
 
@@ -364,6 +383,28 @@ def write_latent_settings(
             fp=estimate_table_fp(angle_grid, forces),
         )
 
+    dihedral_grid = np.linspace(
+        -180.0, 180.0, int(table_points), endpoint=False, dtype=float
+    )
+    for _, spec in _vp_dihedral_tid_spec_pairs(template):
+        if spec.pot_style not in {"table", "table/cut"}:
+            continue
+        stem = str(
+            spec.pot_kwargs.get(
+                "keyword", interaction_table_stem("dihedral", spec.labels)
+            )
+        )
+        write_lammps_table(
+            filename=output_dir / next(table_names),
+            r=dihedral_grid,
+            V=np.zeros(dihedral_grid.size, dtype=float),
+            F=np.zeros(dihedral_grid.size, dtype=float),
+            comment=f"VP flat periodic dihedral table {'-'.join(spec.labels)}",
+            table_name=stem,
+            table_style="dihedral",
+            metadata={"boundary_mode": "periodic"},
+        )
+
     # 2. Render the final settings file.
     settings_text = render_vp_latent_template(
         vp_config, template, default_cutoff=float(table_rmax),
@@ -447,6 +488,14 @@ def _build_pair_potential(key: InteractionKey, interaction: VPInteractionDef) ->
         # Downstream training will regenerate tables from learned
         # parameters.
         return MultiGaussianPotential(a, b, n_gauss=1, cutoff=pair_cutoff(default=25.0))
+
+    if style == "quadratic_repulsion":
+        return TruncatedQuadraticPotential(
+            a,
+            b,
+            float(first_present("A", "amplitude", default=0.0)),
+            pair_cutoff(),
+        )
 
     if style not in POTENTIAL_REGISTRY:
         raise NotImplementedError(
@@ -547,7 +596,12 @@ def _vp_dihedral_tid_spec_pairs(
     return pairs
 
 
-def _render_dihedral_coeff(tid: int, spec: "object") -> str:
+def _render_dihedral_coeff(
+    tid: int,
+    spec: "object",
+    *,
+    table_filename: Optional[str] = None,
+) -> str:
     """Emit a LAMMPS ``dihedral_coeff <id> <style> <params>`` line.
 
     Parameter ordering rules (in order of precedence):
@@ -561,6 +615,21 @@ def _render_dihedral_coeff(tid: int, spec: "object") -> str:
     """
     style = spec.pot_style
     kwargs = dict(spec.pot_kwargs)
+    if style in {"table", "table/cut"}:
+        if table_filename is None:
+            raise ValueError("VP tabulated dihedral is missing its table filename")
+        keyword = str(
+            kwargs.get("keyword", interaction_table_stem("dihedral", spec.labels))
+        )
+        if style == "table":
+            return f"   dihedral_coeff   {tid}  table  {table_filename} {keyword}"
+        cut_k = _format_lammps_token(float(kwargs.get("k", 1.0)))
+        theta_on = _format_lammps_token(float(kwargs.get("theta_on", 170.0)))
+        theta_off = _format_lammps_token(float(kwargs.get("theta_off", 180.0)))
+        return (
+            f"   dihedral_coeff   {tid}  table/cut  aat {cut_k} "
+            f"{theta_on} {theta_off} {table_filename} {keyword}"
+        )
     coeffs = kwargs.pop("coeffs", None)
     if coeffs is not None:
         params = list(coeffs)

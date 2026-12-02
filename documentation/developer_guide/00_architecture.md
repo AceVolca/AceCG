@@ -1,6 +1,6 @@
 # 00 AceCG Software Architecture
 
-*Updated: 2026-08-11. Merged and expanded from draw.md (2026-04-03).*
+*Updated: 2026-12-01. Merged and expanded from draw.md (2026-04-03).*
 
 > This is the top-level architecture document for AceCG and is the recommended first document to read before diving into the code.
 
@@ -19,15 +19,16 @@ Core design principle: **each layer owns only its own concerns, exposes stable A
 ```text
 L6  Workflow
     workflows/base.py, sampling.py, rem.py, cdrem.py,
-    fm.py, dsm.py, cdfm.py, vp_growth.py, trajmap.py
+    fm.py, dsm.py, cdfm.py, ibi.py, vp_growth.py, trajmap.py,
+    cgyaml.py, mapping.py, henm.py
 
 L5  Scheduler / Task Runner
     schedulers/task_scheduler.py, task_runner.py,
     resource_pool.py, mpi_backend.py, profiler.py
 
 L4  Trainers / Solvers / Optimizers
-    trainers/analytic/{rem,mse,fm,cdrem,cdfm,l_zero,multi}.py
-    solvers/fm_matrix.py
+    trainers/analytic/{rem,mse,fm,cdrem,cdfm,ibi,l_zero,multi}.py
+    solvers/fm_matrix.py, mapping.py, henm.py
     optimizers/{adam,adamW,rmsprop,newton_raphson,sgd}.py
 
 L3  Compute Runtime
@@ -35,6 +36,7 @@ L3  Compute Runtime
     compute/frame_geometry.py, energy.py, force.py
     compute/reducers.py, requests.py, cgmap.py, force_mapping.py
     analysis/rdf.py, spectral_rdf.py, spectral_basis.py, fm_residuals.py
+    analysis/boltzmann.py, mapping.py; compute/henm.py
 
 L2  I/O + Config
     io/trajectory.py, forcefield.py, coordinates.py
@@ -47,7 +49,7 @@ L1  Topology / Forcefield
 
 L0  Potentials / Fitters / Samplers
     potentials/{harmonic,bspline,dihedral_bspline,gaussian,gated,lj,...}.py
-    fitters/{fit_bspline,fit_harmonic,fit_multi_gaussian}.py
+    fitters/{fit_bspline,fit_harmonic,fit_multi_gaussian,fit_inverse_boltzmann}.py
     samplers/base.py, conditioned.py
 ```
 
@@ -124,7 +126,7 @@ The core objects are:
 |---|---|
 | `io/trajectory.py` | `iter_frames()`, the unified trajectory reader yielding `(frame_id, positions, box, forces)` |
 | `io/forcefield.py` | `ReadLmpFF` / `WriteLmpFF`, LAMMPS force-field I/O |
-| `io/coordinates.py` | CG coordinate mapping helpers |
+| `io/coordinates.py` | Periodic-box helpers (box classification, minimum image, wrapping) |
 | `io/coordinates_writers.py` | LAMMPS data-file writing, including topology support |
 | `io/tables.py` | LAMMPS tabulated potential I/O |
 | `io/lammps_input.py` | LAMMPS input lexer, continuation handling, and literal include expansion |
@@ -189,6 +191,7 @@ This layer does not own scheduler policy, workflow orchestration, or trainer tal
 | `trainers/analytic/cdfm.py` | `CDFMTrainerAnalytic`, CDFM aggregated by x |
 | `trainers/analytic/mse.py` | `MSETrainerAnalytic`, PMF-matching MSE |
 | `trainers/analytic/multi.py` | `MultiTrainerAnalytic`, multi-trainer composition |
+| `trainers/analytic/ibi.py` | `IBITrainerAnalytic`, damped IBI step on the force basis |
 | `solvers/fm_matrix.py` | `FMMatrixSolver`, exact FM matrix solve: OLS / ridge / Bayesian |
 | `optimizers/adam.py` | Masked Adam |
 | `optimizers/newton_raphson.py` | Second-order Newton-Raphson |

@@ -1,5 +1,6 @@
-MDAnalysis>=2.4
+MDAnalysis>=2.9
 mpi4py>=3.1
+numba>=0.59
 numpy>=1.23
 PyYAML>=6.0
 scipy>=1.10

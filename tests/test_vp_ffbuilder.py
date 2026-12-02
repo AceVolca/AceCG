@@ -21,9 +21,14 @@ import numpy as np
 import pytest
 
 from AceCG.configs.vp_config import VPAtomDef, VPConfig, VPInteractionDef
-from AceCG.potentials.harmonic import HarmonicPotential
+from AceCG.potentials.harmonic import AsymmetricHarmonicPotential, HarmonicPotential
 from AceCG.topology.types import InteractionKey
-from AceCG.topology.vpgrower import VPTopologyTemplate, VPBondSpec, VPAngleSpec
+from AceCG.topology.vpgrower import (
+    VPTopologyTemplate,
+    VPBondSpec,
+    VPAngleSpec,
+    VPDihedralSpec,
+)
 from AceCG.io.vp_ffbuilder import (
     _is_table,
     build_vp_forcefield,
@@ -602,3 +607,109 @@ def test_parse_vp_dihedrals_positional_coeffs():
     assert d.type_keys == ("HG", "MG", "T1", "VP")
     assert d.pot_style == "harmonic"
     assert d.pot_kwargs["coeffs"] == (3.5, 1, 2)
+
+
+def test_asymmetric_vp_bond_exports_exact_piecewise_table(tmp_path):
+    template = replace(
+        _make_template(),
+        vp_bond_specs=(
+            VPBondSpec(
+                vp_name="VP",
+                carrier_name="MG",
+                k=5.0,
+                k_outer=2.0,
+                r0=2.0,
+                astable=True,
+            ),
+        ),
+    )
+    cfg = replace(
+        _make_vp_config(),
+        bonds=(
+            VPInteractionDef(
+                type_keys=("VP", "MG"),
+                pot_style="asymmetric_harmonic",
+                pot_kwargs={
+                    "k_inner": 5.0,
+                    "k_outer": 2.0,
+                    "r0": 2.0,
+                    "astable": True,
+                },
+            ),
+        ),
+    )
+    potential = build_vp_forcefield(cfg, template)[
+        InteractionKey.bond("VP", "MG")
+    ][0]
+    assert isinstance(potential, AsymmetricHarmonicPotential)
+    np.testing.assert_allclose(
+        potential.value(np.array([1.0, 2.0, 3.0])), [5.0, 0.0, 2.0]
+    )
+    write_latent_settings(
+        template=template,
+        vp_config=cfg,
+        output_dir=tmp_path,
+        table_points=101,
+        table_rmin=0.0,
+        table_rmax=10.0,
+    )
+    grid, values, forces = parse_lammps_table(
+        tmp_path / "VP_MG_bon.table",
+        table_name="VP_MG_bon",
+        table_style="bond",
+    )
+    np.testing.assert_allclose(values, potential.value(grid), atol=1.0e-8)
+    np.testing.assert_allclose(forces, potential.force(grid), atol=1.0e-8)
+
+
+def test_flat_periodic_vp_dihedral_table_cut_is_emitted(tmp_path):
+    base = _make_template()
+    key = InteractionKey.dihedral("VP", "HG", "MG", "T1")
+    template = replace(
+        base,
+        dihedrals=np.array([[4, 0, 1, 2]], dtype=np.int64),
+        dihedral_type_ids=np.array([1], dtype=np.int64),
+        dihedral_type_key_by_id={1: key},
+        vp_dihedral_specs=(
+            VPDihedralSpec(
+                vp_name="VP",
+                labels=("VP", "HG", "MG", "T1"),
+                pot_style="table/cut",
+                pot_kwargs={
+                    "file": "VP_DIH.table",
+                    "keyword": "VP_DIH",
+                    "k": 1.0,
+                    "theta_on": 170.0,
+                    "theta_off": 180.0,
+                },
+            ),
+        ),
+    )
+    cfg = replace(
+        _make_vp_config(),
+        dihedrals=(
+            VPInteractionDef(
+                type_keys=("VP", "HG", "MG", "T1"),
+                pot_style="table/cut",
+                pot_kwargs={"file": "VP_DIH.table"},
+            ),
+        ),
+    )
+    settings = write_latent_settings(
+        template=template,
+        vp_config=cfg,
+        output_dir=tmp_path,
+        table_points=720,
+        table_rmin=0.01,
+        table_rmax=15.0,
+    )
+    text = settings.read_text(encoding="utf-8")
+    assert "dihedral_coeff   1  table/cut  aat 1 170 180 VP_DIH.table VP_DIH" in text
+    grid, values, forces = parse_lammps_table(
+        tmp_path / "VP_DIH.table",
+        table_name="VP_DIH",
+        table_style="dihedral",
+    )
+    assert grid.size == 720
+    np.testing.assert_allclose(values, 0.0)
+    np.testing.assert_allclose(forces, 0.0)

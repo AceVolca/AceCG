@@ -26,7 +26,7 @@ import shutil
 import socket
 import subprocess
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -170,17 +170,14 @@ def _sort_slices_by_slurm_nodelist(
     follow the same order or per-segment env (e.g. ``I_MPI_PIN_...``)
     will land on the wrong node.
 
-    Falls back to hostname sort if ``SLURM_JOB_NODELIST`` is unset or
-    cannot be parsed.
+    Falls back to hostname sort only when ``SLURM_JOB_NODELIST`` is unset.
     """
     nodelist = os.environ.get("SLURM_JOB_NODELIST", "")
     if not nodelist:
         return sorted(slices, key=lambda s: s.host)
-    try:
-        from .resource_pool import _parse_slurm_nodelist
-        ordered = _parse_slurm_nodelist(nodelist)
-    except Exception:
-        return sorted(slices, key=lambda s: s.host)
+    from .resource_pool import _parse_slurm_nodelist
+
+    ordered = _parse_slurm_nodelist(nodelist)
     index = {h.split(".")[0]: i for i, h in enumerate(ordered)}
     sentinel = len(index)
 
@@ -189,6 +186,53 @@ def _sort_slices_by_slurm_nodelist(
         return (index.get(host_short, sentinel), host_short)
 
     return sorted(slices, key=key)
+
+
+def _srun_pmi2_launch(
+    srun_path: str | None,
+    slurm_conf: str,
+    placement: Placement,
+    payload_cmd: list[str],
+    run_dir: Path,
+) -> LaunchSpec:
+    """Launch ranks directly with ``srun --mpi=pmi2`` inside a SLURM allocation.
+
+    A SLURM hostfile with one hostname per rank supports heterogeneous
+    per-node counts (e.g. 2 ranks on node A, 5 on node B), and a global
+    ``map_cpu`` list in the same rank order pins each rank to its core
+    regardless of which node it lands on.  All ``SLURM_`` variables are
+    stripped to remove step-scoped pollution; only what srun needs is
+    re-injected.
+    """
+    if srun_path is None:
+        raise RuntimeError("srun not found on PATH")
+    hostfile = run_dir / "srun_hostfile"
+    lines: list[str] = []
+    for s in placement.slices:
+        lines.extend([s.host] * s.n_cpus)
+    hostfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    global_cpu_list: list[str] = []
+    for s in placement.slices:
+        global_cpu_list.extend(str(c) for c in s.cpu_ids)
+    cpu_bind_str = ",".join(global_cpu_list)
+    argv = (
+        srun_path,
+        "--overlap", "--exact",
+        "--mpi=pmi2",
+        "--distribution=arbitrary",
+        f"--cpu-bind=map_cpu:{cpu_bind_str}",
+        "-n", str(placement.n_ranks),
+        *payload_cmd,
+    )
+    return LaunchSpec(
+        argv=argv,
+        env_add={
+            "SLURM_HOSTFILE": str(hostfile),
+            "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID", ""),
+            "SLURM_CONF": slurm_conf,
+        },
+        env_strip_prefixes=("PMI_", "SLURM_"),
+    )
 
 
 def _find_slurm_conf() -> str:
@@ -312,38 +356,12 @@ class IntelMpiBackend(MpiBackend):
         payload_cmd: list[str],
         run_dir: Path,
     ) -> LaunchSpec:
-        if self._srun_path is None:
-            raise RuntimeError("srun not found on PATH")
-        hostfile = run_dir / "srun_hostfile"
-        lines: list[str] = []
-        for s in placement.slices:
-            lines.extend([s.host] * s.n_cpus)
-        hostfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        global_cpu_list: list[str] = []
-        for s in placement.slices:
-            global_cpu_list.extend(str(c) for c in s.cpu_ids)
-        cpu_bind_str = ",".join(global_cpu_list)
-        argv = (
-            self._srun_path,
-            "--overlap", "--exact",
-            "--mpi=pmi2",
-            "--distribution=arbitrary",
-            f"--cpu-bind=map_cpu:{cpu_bind_str}",
-            "-n", str(placement.n_ranks),
-            *payload_cmd,
+        spec = _srun_pmi2_launch(
+            self._srun_path, self._slurm_conf, placement, payload_cmd, run_dir
         )
-        env_add: dict[str, str] = {
-            "SLURM_HOSTFILE": str(hostfile),
-            "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID", ""),
-            "SLURM_CONF": self._slurm_conf,
-        }
-        if self._libpmi2_path:
-            env_add["I_MPI_PMI_LIBRARY"] = self._libpmi2_path
-        return LaunchSpec(
-            argv=argv,
-            env_add=env_add,
-            env_strip_prefixes=("PMI_", "SLURM_"),
-        )
+        if not self._libpmi2_path:
+            return spec
+        return replace(spec, env_add={**spec.env_add, "I_MPI_PMI_LIBRARY": self._libpmi2_path})
 
     def _realize_slurm_mpmd(
         self,
@@ -407,10 +425,51 @@ class IntelMpiBackend(MpiBackend):
 
 
 # ---------------------------------------------------------------------------
-# OpenMPI
+# OpenMPI and MPICH: srun spawns the ranks directly inside SLURM
 # ---------------------------------------------------------------------------
 
-class OpenMpiBackend(MpiBackend):
+class _SrunPmi2Backend(MpiBackend):
+    """Shared dispatch for MPI families that ``srun --mpi=pmi2`` launches directly.
+
+    Inside a SLURM allocation every placement (even a single local host) goes
+    through :func:`_srun_pmi2_launch`; outside SLURM, subclasses supply the
+    single-host and SSH launches.
+    """
+
+    supports_multi_host = True
+
+    def __init__(self, mpirun_path: str) -> None:
+        self.mpirun_path = mpirun_path
+        self._srun_path: str | None = shutil.which("srun")
+        self._slurm_conf: str = _find_slurm_conf()
+
+    def realize(
+        self,
+        placement: Placement,
+        payload_cmd: list[str],
+        run_dir: Path,
+    ) -> LaunchSpec:
+        """Build the launch command for a placement."""
+        if os.environ.get("SLURM_JOB_ID"):
+            return _srun_pmi2_launch(
+                self._srun_path, self._slurm_conf, placement, payload_cmd, run_dir
+            )
+        if _is_local(placement):
+            return self._realize_local(placement, payload_cmd)
+        return self._realize_ssh(placement, payload_cmd, run_dir)
+
+    @abstractmethod
+    def _realize_local(self, placement: Placement, payload_cmd: list[str]) -> LaunchSpec:
+        """Single-host launch outside SLURM."""
+
+    @abstractmethod
+    def _realize_ssh(
+        self, placement: Placement, payload_cmd: list[str], run_dir: Path
+    ) -> LaunchSpec:
+        """Multi-host launch over SSH outside SLURM."""
+
+
+class OpenMpiBackend(_SrunPmi2Backend):
     """OpenMPI backend — supports local, SLURM, and SSH launches.
 
     **Local** (single-host): ``mpirun --mca btl self,vader`` for
@@ -430,25 +489,6 @@ class OpenMpiBackend(MpiBackend):
     """
 
     name = "openmpi"
-    supports_multi_host = True
-
-    def __init__(self, mpirun_path: str) -> None:
-        self.mpirun_path = mpirun_path
-        self._srun_path: str | None = shutil.which("srun")
-        self._slurm_conf: str = _find_slurm_conf()
-
-    def realize(
-        self,
-        placement: Placement,
-        payload_cmd: list[str],
-        run_dir: Path,
-    ) -> LaunchSpec:
-        """Build the OpenMPI launch command for a placement."""
-        if os.environ.get("SLURM_JOB_ID"):
-            return self._realize_slurm(placement, payload_cmd, run_dir)
-        if _is_local(placement):
-            return self._realize_local(placement, payload_cmd)
-        return self._realize_ssh(placement, payload_cmd, run_dir)
 
     # -- Local (single-host, shared-memory) ------------------------------
 
@@ -469,52 +509,6 @@ class OpenMpiBackend(MpiBackend):
             *payload_cmd,
         )
         return LaunchSpec(argv=argv, env_add={})
-
-    # -- SLURM (multi-host) ---------------------------------------------
-
-    def _realize_slurm(
-        self,
-        placement: Placement,
-        payload_cmd: list[str],
-        run_dir: Path,
-    ) -> LaunchSpec:
-        if self._srun_path is None:
-            raise RuntimeError("srun not found on PATH")
-
-        # SLURM hostfile: one hostname per rank — supports heterogeneous
-        # per-node counts (e.g. 2 ranks on node A, 5 on node B).
-        hostfile = run_dir / "srun_hostfile"
-        lines: list[str] = []
-        for s in placement.slices:
-            lines.extend([s.host] * s.n_cpus)
-        hostfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        # Per-rank CPU binding: build a global map_cpu list following
-        # the hostfile rank order.  Each rank is pinned to its specific
-        # core regardless of which node it lands on (heterogeneous-safe).
-        global_cpu_list: list[str] = []
-        for s in placement.slices:
-            global_cpu_list.extend(str(c) for c in s.cpu_ids)
-        cpu_bind_str = ",".join(global_cpu_list)
-        argv = (
-            self._srun_path,
-            "--overlap", "--exact",
-            "--mpi=pmi2",
-            "--distribution=arbitrary",
-            f"--cpu-bind=map_cpu:{cpu_bind_str}",
-            "-n", str(placement.n_ranks),
-            *payload_cmd,
-        )
-        # Strip ALL SLURM_ vars to remove step-scoped pollution,
-        # then re-inject only what srun needs.
-        return LaunchSpec(
-            argv=argv,
-            env_add={
-                "SLURM_HOSTFILE": str(hostfile),
-                "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID", ""),
-                "SLURM_CONF": self._slurm_conf,
-            },
-            env_strip_prefixes=("PMI_", "SLURM_"),
-        )
 
     # -- SSH (multi-host, no SLURM) --------------------------------------
 
@@ -546,11 +540,7 @@ class OpenMpiBackend(MpiBackend):
         return LaunchSpec(argv=argv, env_add={})
 
 
-# ---------------------------------------------------------------------------
-# MPICH
-# ---------------------------------------------------------------------------
-
-class MpichBackend(MpiBackend):
+class MpichBackend(_SrunPmi2Backend):
     """MPICH backend — supports local, SLURM, and SSH launches.
 
     **Local** (single-host): Hydra with ``-launcher fork`` and
@@ -567,25 +557,6 @@ class MpichBackend(MpiBackend):
     """
 
     name = "mpich"
-    supports_multi_host = True
-
-    def __init__(self, mpirun_path: str) -> None:
-        self.mpirun_path = mpirun_path
-        self._srun_path: str | None = shutil.which("srun")
-        self._slurm_conf: str = _find_slurm_conf()
-
-    def realize(
-        self,
-        placement: Placement,
-        payload_cmd: list[str],
-        run_dir: Path,
-    ) -> LaunchSpec:
-        """Build the MPICH launch command for a placement."""
-        if os.environ.get("SLURM_JOB_ID"):
-            return self._realize_slurm(placement, payload_cmd, run_dir)
-        if _is_local(placement):
-            return self._realize_local(placement, payload_cmd)
-        return self._realize_ssh(placement, payload_cmd, run_dir)
 
     # -- Local (single-host) ---------------------------------------------
 
@@ -605,51 +576,6 @@ class MpichBackend(MpiBackend):
             *payload_cmd,
         )
         return LaunchSpec(argv=argv, env_add={})
-
-    # -- SLURM (multi-host) ---------------------------------------------
-
-    def _realize_slurm(
-        self,
-        placement: Placement,
-        payload_cmd: list[str],
-        run_dir: Path,
-    ) -> LaunchSpec:
-        if self._srun_path is None:
-            raise RuntimeError("srun not found on PATH")
-        # SLURM hostfile: one hostname per rank — supports heterogeneous
-        # per-node counts (e.g. 2 ranks on node A, 5 on node B).
-        hostfile = run_dir / "srun_hostfile"
-        lines: list[str] = []
-        for s in placement.slices:
-            lines.extend([s.host] * s.n_cpus)
-        hostfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        # Per-rank CPU binding: build a global map_cpu list following
-        # the hostfile rank order.  Each rank is pinned to its specific
-        # core regardless of which node it lands on (heterogeneous-safe).
-        global_cpu_list: list[str] = []
-        for s in placement.slices:
-            global_cpu_list.extend(str(c) for c in s.cpu_ids)
-        cpu_bind_str = ",".join(global_cpu_list)
-        argv = (
-            self._srun_path,
-            "--overlap", "--exact",
-            "--mpi=pmi2",
-            "--distribution=arbitrary",
-            f"--cpu-bind=map_cpu:{cpu_bind_str}",
-            "-n", str(placement.n_ranks),
-            *payload_cmd,
-        )
-        # Strip ALL SLURM_ vars to remove step-scoped pollution,
-        # then re-inject only what srun needs.
-        return LaunchSpec(
-            argv=argv,
-            env_add={
-                "SLURM_HOSTFILE": str(hostfile),
-                "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID", ""),
-                "SLURM_CONF": self._slurm_conf,
-            },
-            env_strip_prefixes=("PMI_", "SLURM_"),
-        )
 
     # -- SSH (multi-host, no SLURM) --------------------------------------
 
@@ -792,7 +718,7 @@ def _probe_executable_output(exe: str, *argsets: tuple[str, ...]) -> str:
                 errors="ignore",
                 timeout=5,
             )
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             continue
         output = (result.stdout + result.stderr).strip()
         if output:

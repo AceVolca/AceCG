@@ -12,7 +12,6 @@ reduced across replicas by ``CDFMTrainerAnalytic``.
 from __future__ import annotations
 
 import pickle
-import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -170,20 +169,6 @@ class CDFMWorkflow(SamplingWorkflow):
             rng=self.workflow_rng,
         )
 
-    # ── FF copy helper ──────────────────────────────────────────
-
-    def _copy_ff_to_run(self, ff_dir: Path, run_dir: Path) -> None:
-        """Copy forcefield bundle (table files + settings) to a replica dir.
-
-        Skips ``.pkl`` snapshots — those are consumed by the MPI engine
-        via the ``forcefield_path`` key in post_spec, not by LAMMPS.
-        """
-        for src in ff_dir.rglob("*"):
-            if src.is_file() and src.suffix != ".pkl":
-                dst = run_dir / src.relative_to(ff_dir)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-
     # ── task-spec builder ───────────────────────────────────────
 
     def _build_zbx_task(
@@ -212,36 +197,19 @@ class CDFMWorkflow(SamplingWorkflow):
                 "carry its paired reference-force .npy."
             )
 
-        post_spec: Dict[str, Any] = {
-            "work_dir": str(plan.run_dir),
-            "forcefield_path": str(ff_snapshot_path),
-            # The replica's "topology" for the MPI post is its own init
-            # config; rank 0 uses this single .data file both to compute
-            # the baseline y_eff and to provide the topology for the
-            # main frame loop over the replica trajectory.
-            "topology": str(plan.init_config_path),
-            "trajectory": str(plan.trajectory_path),
-            "exclude_bonded": cfg.system.exclude_bonded,
-            "exclude_option": cfg.system.exclude_option,
-            "cutoff": cfg.system.cutoff,
-            "steps": [
-                {
-                    "step_mode": "cdfm_zbx",
-                    "mode": mode,
-                    "beta": self.beta,
-                    "init_force_path": str(plan.init_force_path),
-                    "init_frame_id": int(plan.frame_id)
-                    if plan.frame_id is not None
-                    else 0,
-                    "output_file": "result.pkl",
-                }
-            ],
+        step: Dict[str, Any] = {
+            "step_mode": "cdfm_zbx",
+            "mode": mode,
+            "beta": self.beta,
+            "init_force_path": str(plan.init_force_path),
+            "init_frame_id": int(plan.frame_id) if plan.frame_id is not None else 0,
+            "output_file": "result.pkl",
         }
-        if cfg.system.type_names is not None:
-            post_spec["atom_type_name_aliases"] = cfg.system.type_names
-        if cfg.vp is not None:
-            post_spec["vp_names"] = list(cfg.vp.vp_names)
-        self._apply_sampling_trajectory_format(post_spec, plan)
+        post_spec = self._sampled_post_spec(plan, ff_snapshot_path, step)
+        # The replica's topology for the MPI post is its own init config: rank 0
+        # uses this single .data file both for the baseline y_eff and as the
+        # topology of the frame loop over the replica trajectory.
+        post_spec["topology"] = str(plan.init_config_path)
 
         return TaskSpec(
             task_class="zbx",
@@ -389,7 +357,7 @@ class CDFMWorkflow(SamplingWorkflow):
                 n_runs=K,
             )
             for plan in zbx_state.replica_plans:
-                self._copy_ff_to_run(ff_dir, plan.run_dir)
+                self._copy_forcefield_bundle_to_run(ff_dir, plan.run_dir)
 
             # ── Phase 3: build task specs ────────────────────────
             zbx_tasks = [
@@ -432,7 +400,6 @@ class CDFMWorkflow(SamplingWorkflow):
                 int(np.asarray(param_mask).size),
             )
             self.zbx_sampler.clean_epoch(zbx_state)
-            self._snapshot_optimizer(ff_dir)
             self._write_workflow_checkpoint(ff_dir)
             if (
                 self._validation_enabled()

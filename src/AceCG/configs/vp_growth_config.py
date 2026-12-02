@@ -21,15 +21,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional, Tuple
+from typing import Any, Dict, Mapping, MutableMapping, Optional, Tuple
 
-from .parser import (
-    ACGConfigError,
-    _parse_scalar_or_literal,
-    _parse_type_names,
-    parse_acg_text,
-)
-from .utils import parse_bool_token
+from .parser import ACGConfigError, _parse_type_names, parse_acg_text
+from .utils import config_bool, config_paths, optional_str, parse_frame_ids
 from .vp_config import VPConfig, parse_vp_config
 from ..io.trajectory import format_for_path
 
@@ -211,9 +206,10 @@ def _build_aa_ref(
             f"Allowed: {sorted(_AA_REF_KEYS)}"
         )
 
-    trajs = aa_raw.pop("trajectory_files", ())
-    trajectory_files = _normalize_trajectory_files(trajs)
-    ref_topo = _pop_optional_str(aa_raw, "ref_topo")
+    trajectory_files = config_paths(
+        aa_raw.pop("trajectory_files", None), "[aa_ref] trajectory_files"
+    )
+    ref_topo = optional_str(aa_raw.pop("ref_topo", None))
     if ref_topo is None:
         raise ACGConfigError("[aa_ref] ref_topo is required.")
 
@@ -234,21 +230,21 @@ def _build_aa_ref(
         skip_frames=int(aa_raw.pop("skip_frames", 0)),
         every=int(aa_raw.pop("every", 1)),
         n_frames=int(aa_raw.pop("n_frames", 0)),
-        include_forces=_as_bool(aa_raw.pop("include_forces", False)),
+        # VP growth reads a blank boolean value (``include_forces =``) as false.
+        include_forces=config_bool(
+            aa_raw.pop("include_forces", False) or False, "[aa_ref] include_forces"
+        ),
     )
 
 
 def _build_run(vp_raw: MutableMapping[str, Any]) -> VPGrowthRun:
-    output_dir = _pop_optional_str(vp_raw, "output_dir")
+    output_dir = optional_str(vp_raw.pop("output_dir", None))
     if output_dir is None:
         raise ACGConfigError("[vp] output_dir is required.")
 
-    frame_ids_raw = vp_raw.pop("frame_ids", None)
-    frame_ids = _parse_frame_ids(frame_ids_raw)
-
     return VPGrowthRun(
         output_dir=output_dir,
-        frame_ids=frame_ids,
+        frame_ids=parse_frame_ids(vp_raw.pop("frame_ids", None), "[vp] frame_ids"),
         orientation_seed_base=int(vp_raw.pop("orientation_seed_base", 0)),
         latent_settings_name=str(
             vp_raw.pop("latent_settings_name", "latent.settings")
@@ -256,7 +252,8 @@ def _build_run(vp_raw: MutableMapping[str, Any]) -> VPGrowthRun:
         table_points=int(vp_raw.pop("table_points", 2500)),
         table_rmin=float(vp_raw.pop("table_rmin", 0.01)),
         table_rmax=float(vp_raw.pop("table_rmax", 25.0)),
-        overwrite=_as_bool(vp_raw.pop("overwrite", False)),
+        # A blank ``overwrite =`` reads as false, as for ``include_forces``.
+        overwrite=config_bool(vp_raw.pop("overwrite", False) or False, "[vp] overwrite"),
     )
 
 
@@ -270,10 +267,7 @@ def _apply_vp_topology_overrides(
     """
     kwargs: Dict[str, Any] = {}
     if "selection" in vp_raw:
-        raw_val = vp_raw.pop("selection")
-        kwargs["selection"] = (
-            None if raw_val is None else str(raw_val).strip() or None
-        )
+        kwargs["selection"] = optional_str(vp_raw.pop("selection"))
     if "atomtype_order" in vp_raw:
         order = str(vp_raw.pop("atomtype_order")).strip().lower()
         if order not in {"front", "back"}:
@@ -286,87 +280,6 @@ def _apply_vp_topology_overrides(
     if "clash_min_distance" in vp_raw:
         kwargs["clash_min_distance"] = float(vp_raw.pop("clash_min_distance"))
     return replace(vp_core, **kwargs) if kwargs else vp_core
-
-
-# ─── Field-level helpers ──────────────────────────────────────────────
-
-
-def _parse_frame_ids(raw: Any) -> Optional[Tuple[int, ...]]:
-    """Parse ``[vp] frame_ids``.
-
-    Accepted forms:
-      - absent / ``None`` / ``"all"``  → ``None`` (derive from aa_ref window)
-      - tuple/list of ints             → tuple as-is
-      - ``"0-499"``                    → inclusive integer range
-      - ``"[0, 1, 2]"`` or ``"0, 1, 2"`` → parsed as list/tuple
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, (list, tuple)):
-        return tuple(int(x) for x in raw)
-    if isinstance(raw, int):
-        return (int(raw),)
-    if not isinstance(raw, str):
-        raise ACGConfigError(
-            f"[vp] frame_ids must be a string, list, or int; got {type(raw).__name__}."
-        )
-    text = raw.strip()
-    if not text or text.lower() == "all":
-        return None
-    if "-" in text and "," not in text and not text.startswith("["):
-        lo_s, hi_s = text.split("-", 1)
-        lo, hi = int(lo_s.strip()), int(hi_s.strip())
-        if hi < lo:
-            raise ACGConfigError(
-                f"[vp] frame_ids range must satisfy lo <= hi, got {text!r}."
-            )
-        return tuple(range(lo, hi + 1))
-    parsed = _parse_scalar_or_literal(text)
-    if isinstance(parsed, (list, tuple)):
-        return tuple(int(x) for x in parsed)
-    if isinstance(parsed, int):
-        return (int(parsed),)
-    raise ACGConfigError(
-        f"[vp] frame_ids cannot be interpreted as an integer list: {text!r}."
-    )
-
-
-def _normalize_trajectory_files(raw: Any) -> Tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        text = raw.strip()
-        return (text,) if text else ()
-    if isinstance(raw, Iterable):
-        return tuple(str(item) for item in raw)
-    raise ACGConfigError(
-        f"[aa_ref] trajectory_files must be a string or iterable of strings; "
-        f"got {type(raw).__name__}."
-    )
-
-
-def _pop_optional_str(
-    mapping: MutableMapping[str, Any], key: str
-) -> Optional[str]:
-    raw = mapping.pop(key, None)
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return text or None
-
-
-def _as_bool(raw: Any) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    if isinstance(raw, str):
-        parsed = parse_bool_token(raw)
-        if parsed is not None:
-            return parsed
-        if raw.strip() == "":
-            return False
-    raise ACGConfigError(f"Cannot interpret {raw!r} as a boolean.")
 
 
 # ─── Cross-section validation ─────────────────────────────────────────

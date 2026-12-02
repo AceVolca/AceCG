@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "AceCG"
-version = "0.2.0"
+version = "0.3.0"
 description = "AceCG: A Comprehensive Engine for Coarse-Graining"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.9"
 dependencies = [
-    "MDAnalysis>=2.4",
+    # io/lammps_dump.LammpsDumpReader extends the DumpReader of 2.9.
+    "MDAnalysis>=2.9",
     "mpi4py>=3.1",
+    "numba>=0.59",
     "numpy>=1.23",
     "PyYAML>=6.0",
     "scipy>=1.10",
@@ -18,9 +20,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-numba = [
-    "numba>=0.59",
-]
 force-map = [
     "qpsolvers>=4.4",
     "osqp>=0.6",
@@ -34,7 +33,12 @@ acg-cdfm = "AceCG.workflows.cdfm:main"
 acg-cdrem = "AceCG.workflows.cdrem:main"
 acg-vpgrower = "AceCG.workflows.vp_growth:main"
 acg-trajmap = "AceCG.workflows.trajmap:main"
+acg-cgyaml = "AceCG.workflows.cgyaml:main"
 acg-boundary-prior = "AceCG.workflows.boundary_prior:main"
+acg-mapopt = "AceCG.workflows.mapping:main"
+acg-henm = "AceCG.workflows.henm:main"
+acg-ib = "AceCG.workflows.ibi:ib_main"
+acg-ibi = "AceCG.workflows.ibi:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

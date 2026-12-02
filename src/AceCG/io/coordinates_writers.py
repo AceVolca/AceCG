@@ -216,6 +216,7 @@ def write_lammps_data(
     angle_type_ids: Optional[np.ndarray] = None,
     dihedrals: Optional[np.ndarray] = None,
     dihedral_type_ids: Optional[np.ndarray] = None,
+    box_padding: float = 10.0,
 ) -> None:
     """Write a minimal LAMMPS data file for CG coordinates.
 
@@ -242,6 +243,8 @@ def write_lammps_data(
         Optional bonded topology arrays using zero-based atom indices.
     bond_type_ids, angle_type_ids, dihedral_type_ids : np.ndarray, optional
         One-based type ids for each provided bonded term.
+    box_padding : float, default=10.0
+        Margin in Angstrom around the coordinates when ``box_A`` is omitted.
     """
     atom_style = atom_style.lower().strip()
     if atom_style not in ("atomic", "full"):
@@ -290,7 +293,7 @@ def write_lammps_data(
         bonds=bonds_array,
         bead_records=beads,
     )
-    xlo, xhi, ylo, yhi, zlo, zhi = _box_bounds(wrapped_coords, box_A)
+    xlo, xhi, ylo, yhi, zlo, zhi = _box_bounds(wrapped_coords, box_A, pad=box_padding)
 
     with path.open("w") as f:
         f.write(f"{title}\n\n")
@@ -368,3 +371,22 @@ def write_lammps_data(
                 f.write(
                     f"{dihedral_id} {int(type_id)} {int(index_i) + 1} {int(index_j) + 1} {int(index_k) + 1} {int(index_l) + 1}\n"
                 )
+
+
+def write_lammps_harmonic_bonds(
+    path: Union[str, Path],
+    forcefield: Mapping[Any, Sequence[Any]],
+    bond_types: Sequence[Any],
+) -> None:
+    """Write a ``bond_style harmonic`` include with one ``bond_coeff`` per bond type.
+
+    ``bond_types[t - 1]`` is the forcefield key of LAMMPS bond type ``t`` in the
+    matching data file. Each key holds one harmonic potential whose ``(k, r0)``
+    parameters are already in the LAMMPS ``E = K (r - r0)^2`` convention.
+    """
+    lines = ["bond_style harmonic"]
+    for type_id, key in enumerate(bond_types, start=1):
+        (potential,) = forcefield[key]
+        k, r0 = potential.get_params()
+        lines.append(f"bond_coeff {type_id} {float(k):.12g} {float(r0):.12g}")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")

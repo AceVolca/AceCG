@@ -284,7 +284,7 @@ def test_sampling_workflow_resolves_relative_input_pool_and_float_cutoff(monkeyp
         lambda self, sim_cmd=None: SimpleNamespace(hosts=[SimpleNamespace(n_cpus=4)]),
     )
     monkeypatch.setattr(SamplingWorkflow, "_build_scheduler", lambda self: SimpleNamespace())
-    monkeypatch.setattr("AceCG.workflows.sampling.ReadLmpFF", _fake_read_lmpff)
+    monkeypatch.setattr("AceCG.workflows.base.ReadLmpFF", _fake_read_lmpff)
 
     workflow = _SamplingHarness(
         _make_config(
@@ -328,7 +328,7 @@ def test_sampling_workflow_builds_grouped_init_pool_rounds(monkeypatch, tmp_path
     )
     monkeypatch.setattr(SamplingWorkflow, "_build_scheduler", lambda self: SimpleNamespace())
     monkeypatch.setattr(
-        "AceCG.workflows.sampling.ReadLmpFF",
+        "AceCG.workflows.base.ReadLmpFF",
         lambda *args, **kwargs: _linear_forcefield(),
     )
 
@@ -372,7 +372,7 @@ def test_rem_builds_constant_aa_stats_from_relative_cache(monkeypatch, tmp_path)
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([1.0, 2.0]),
+                "energy_grad_avg": np.array([1.0, 2.0]),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -395,6 +395,36 @@ def test_rem_builds_constant_aa_stats_from_relative_cache(monkeypatch, tmp_path)
     assert workflow.aa_data_strategy.gradient_convention == "gauge_free"
 
 
+def test_rem_reuses_its_own_aa_precompute_as_the_cache(monkeypatch, tmp_path):
+    config_path = tmp_path / "config" / "test.acg"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text("# config\n", encoding="utf-8")
+
+    def _fake_run_post(spec, resource_pool, *, run_dir=None, python_exe=None):
+        output_path = Path(spec["steps"][0]["output_file"])
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "wb") as fh:
+            pickle.dump(
+                {
+                    "energy_grad_avg": np.array([1.0, 2.0]),
+                    "d2U_avg": np.eye(2, dtype=np.float64),
+                    "gradient_convention": "gauge_free",
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+
+    _patch_workflow_basics(monkeypatch, _linear_forcefield())
+    monkeypatch.setattr("AceCG.workflows.base.run_post", _fake_run_post)
+    first = REMWorkflow(
+        _make_config(config_path, optimizer=None, trajectory_files=("aa/reference.lammpstrj",))
+    )
+    precompute = first.output_dir / "aa_precompute" / "aa_stats.pkl"
+    reused = REMWorkflow(_make_config(config_path, optimizer=None, all_atom_data_path=str(precompute)))
+    np.testing.assert_array_equal(reused.aa_data_strategy.energy_grad, first.aa_data_strategy.energy_grad)
+    np.testing.assert_array_equal(reused.aa_data_strategy.d2U, first.aa_data_strategy.d2U)
+
+
 def test_rem_rejects_cached_aa_stats_without_gauge_free_convention(monkeypatch, tmp_path):
     config_path = tmp_path / "config" / "test.acg"
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -403,7 +433,7 @@ def test_rem_rejects_cached_aa_stats_without_gauge_free_convention(monkeypatch, 
     cache_path = config_path.parent / "cache" / "aa.pkl"
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with open(cache_path, "wb") as fh:
-        pickle.dump({"energy_grad_AA": np.array([1.0, 2.0])}, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump({"energy_grad_avg": np.array([1.0, 2.0])}, fh, protocol=pickle.HIGHEST_PROTOCOL)
 
     _patch_workflow_basics(monkeypatch, _linear_forcefield())
 
@@ -427,7 +457,7 @@ def test_rem_rejects_cached_physical_aa_stats(monkeypatch, tmp_path):
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([1.0, 2.0]),
+                "energy_grad_avg": np.array([1.0, 2.0]),
                 "gradient_convention": "physical",
             },
             fh,
@@ -468,7 +498,7 @@ def test_rem_builds_dynamic_aa_strategy_from_resolved_trajectories(monkeypatch, 
             )
 
     _patch_workflow_basics(monkeypatch, _nonlinear_forcefield())
-    monkeypatch.setattr("AceCG.workflows.sampling.run_post", _fake_run_post)
+    monkeypatch.setattr("AceCG.workflows.base.run_post", _fake_run_post)
 
     workflow = REMWorkflow(
         _make_config(
@@ -525,7 +555,7 @@ def test_rem_noisy_aa_strategy_forwards_noise_spec(monkeypatch, tmp_path):
         subsample_per_epoch=640,
     )
     _patch_workflow_basics(monkeypatch, _nonlinear_forcefield())
-    monkeypatch.setattr("AceCG.workflows.sampling.run_post", _fake_run_post)
+    monkeypatch.setattr("AceCG.workflows.base.run_post", _fake_run_post)
 
     workflow = REMWorkflow(
         _make_config(
@@ -562,7 +592,7 @@ def test_rem_requires_hessian_cache_when_optimizer_is_newton(monkeypatch, tmp_pa
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([1.0, 2.0]),
+                "energy_grad_avg": np.array([1.0, 2.0]),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -571,7 +601,7 @@ def test_rem_requires_hessian_cache_when_optimizer_is_newton(monkeypatch, tmp_pa
 
     _patch_workflow_basics(monkeypatch, _linear_forcefield())
 
-    with pytest.raises(KeyError, match="d2U_AA"):
+    with pytest.raises(KeyError, match="d2U_avg"):
         REMWorkflow(
             _make_config(
                 config_path,
@@ -591,8 +621,8 @@ def test_rem_run_builds_canonical_xz_taskspec_and_sets_need_hessian(monkeypatch,
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([0.0, 0.0]),
-                "d2U_AA": np.eye(2, dtype=np.float64),
+                "energy_grad_avg": np.array([0.0, 0.0]),
+                "d2U_avg": np.eye(2, dtype=np.float64),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -613,7 +643,7 @@ def test_rem_run_builds_canonical_xz_taskspec_and_sets_need_hessian(monkeypatch,
         _fake_write_forcefield,
     )
     monkeypatch.setattr(
-        "AceCG.workflows.sampling.run_post",
+        "AceCG.workflows.base.run_post",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Unexpected direct workflow run_post call")),
     )
 
@@ -653,8 +683,8 @@ def test_rem_run_can_archive_training_trajectory(monkeypatch, tmp_path):
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([0.0, 0.0]),
-                "d2U_AA": np.eye(2, dtype=np.float64),
+                "energy_grad_avg": np.array([0.0, 0.0]),
+                "d2U_avg": np.eye(2, dtype=np.float64),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -700,8 +730,8 @@ def test_rem_run_forwards_mdanalysis_sampling_format_to_cg_post_spec(monkeypatch
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([0.0, 0.0]),
-                "d2U_AA": np.eye(2, dtype=np.float64),
+                "energy_grad_avg": np.array([0.0, 0.0]),
+                "d2U_avg": np.eye(2, dtype=np.float64),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -783,8 +813,8 @@ def test_rem_run_forwards_perf_trace_to_cg_post_spec(monkeypatch, tmp_path):
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([0.0, 0.0]),
-                "d2U_AA": np.eye(2, dtype=np.float64),
+                "energy_grad_avg": np.array([0.0, 0.0]),
+                "d2U_avg": np.eye(2, dtype=np.float64),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -839,8 +869,8 @@ def test_rem_resume_restores_sampler_state_and_workflow_rng(monkeypatch, tmp_pat
     with open(cache_path, "wb") as fh:
         pickle.dump(
             {
-                "energy_grad_AA": np.array([0.0, 0.0]),
-                "d2U_AA": np.eye(2, dtype=np.float64),
+                "energy_grad_avg": np.array([0.0, 0.0]),
+                "d2U_avg": np.eye(2, dtype=np.float64),
                 "gradient_convention": "gauge_free",
             },
             fh,
@@ -861,7 +891,7 @@ def test_rem_resume_restores_sampler_state_and_workflow_rng(monkeypatch, tmp_pat
 
     monkeypatch.setattr(SamplingWorkflow, "_write_forcefield", _fake_write_forcefield)
     monkeypatch.setattr(
-        "AceCG.workflows.sampling.run_post",
+        "AceCG.workflows.base.run_post",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Unexpected direct workflow run_post call")),
     )
 
@@ -893,7 +923,7 @@ def test_rem_resume_restores_sampler_state_and_workflow_rng(monkeypatch, tmp_pat
     _patch_workflow_basics(monkeypatch, _linear_forcefield(), scheduler=scheduler_2, sampler=sampler_2)
     monkeypatch.setattr(SamplingWorkflow, "_write_forcefield", _fake_write_forcefield)
     monkeypatch.setattr(
-        "AceCG.workflows.sampling.run_post",
+        "AceCG.workflows.base.run_post",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Unexpected direct workflow run_post call")),
     )
 

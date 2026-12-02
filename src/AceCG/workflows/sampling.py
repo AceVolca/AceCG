@@ -1,15 +1,13 @@
-"""SamplingWorkflow — base for all sampling-based workflows (REM, CDREM, CDFM).
+"""SamplingWorkflow — base for all sampling-based workflows (REM, CDREM, CDFM, IBI).
 
-Adds forcefield loading (``ReadLmpFF``), sampler construction, scheduler
-construction, and AA-data strategy on top of ``BaseWorkflow``.
+Adds the runtime forcefield, sampler and scheduler construction, sampled-
+trajectory post specs, the AA-data strategy, and checkpoint I/O on top of
+``BaseWorkflow``.
 """
 
 from __future__ import annotations
 
-import copy
 import pickle
-import shlex
-import shutil
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
@@ -19,17 +17,19 @@ import numpy as np
 
 from ..configs.energy_mask import normalize_energy_mask_spec
 from ..configs.models import ACGConfig
-from ..configs.utils import parse_pair_style_options
-from ..io.forcefield import ReadLmpFF
+from ..io.logger import get_screen_logger
 from ..io.trajectory import format_for_path
 from ..samplers.base import BaseSampler, InitConfigRecord
-from ..schedulers.task_runner import run_post
-from ..schedulers.task_scheduler import TaskScheduler
+from ..schedulers.task_scheduler import TaskScheduler, TaskSpec
 from ..topology.forcefield import Forcefield
 from .base import BaseWorkflow
 
+logger = get_screen_logger("sampling")
 
-_BOLTZMANN_KCAL = 0.001987204  # kcal/(mol·K)
+# Keys of the AA statistics pickle the AA pass writes (``aa_precompute/aa_stats.pkl``);
+# ``aa_ref.all_atom_data_path`` reads the same file format.
+_AA_GRAD_KEY = "energy_grad_avg"
+_AA_HESS_KEY = "d2U_avg"
 
 
 def resolve_aa_noise_sigma(noise: Any, *, n_epochs: int, stage: int) -> float:
@@ -162,23 +162,6 @@ class SamplingWorkflow(BaseWorkflow):
 
     # ── builders ────────────────────────────────────────────────
 
-    def _build_forcefield(self) -> Forcefield:
-        """Load forcefield via ``ReadLmpFF`` from config paths."""
-        cfg = self.config.system
-        pair_style, sel_styles = parse_pair_style_options(cfg.pair_style)
-        ff_path = self._resolve_config_path(cfg.forcefield_path)
-        if ff_path is None:
-            raise ValueError("system.forcefield_path is required for sampling workflows.")
-        return ReadLmpFF(
-            str(ff_path),
-            pair_style,
-            pair_typ_sel=sel_styles,
-            cutoff=float(cfg.cutoff) if cfg.cutoff is not None else None,
-            table_fit=cfg.table_fit or "multigaussian",
-            table_fit_overrides=cfg.table_fit_overrides,
-            topology_arrays=self.topology,
-        )
-
     def _build_scheduler(self) -> TaskScheduler:
         cfg = self.config.scheduler
         return TaskScheduler(
@@ -240,15 +223,72 @@ class SamplingWorkflow(BaseWorkflow):
         if fmt is not None and fmt.upper() != "LAMMPSDUMP":
             post_spec["trajectory_format"] = fmt
 
-    def _derive_beta(self) -> float:
-        """Derive β = 1/(kB·T) from config.training.temperature."""
-        T = self.config.training.temperature
-        if T is None or T <= 0:
-            raise ValueError(
-                "training.temperature must be a positive float for "
-                f"{self.config.training.method} workflows."
-            )
-        return 1.0 / (_BOLTZMANN_KCAL * T)
+    def _sampled_post_spec(
+        self,
+        plan: Any,
+        forcefield_path: Path,
+        step: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Post spec over one replica's sampled CG trajectory."""
+        cfg = self.config
+        post_spec: Dict[str, Any] = {
+            "work_dir": str(plan.run_dir),
+            "forcefield_path": str(forcefield_path),
+            "topology": str(self._resolve_config_path(cfg.system.topology_file)),
+            "trajectory": str(plan.trajectory_path),
+            "exclude_bonded": cfg.system.exclude_bonded,
+            "exclude_option": cfg.system.exclude_option,
+            "cutoff": cfg.system.cutoff,
+            "steps": [step],
+        }
+        if cfg.system.type_names is not None:
+            post_spec["atom_type_name_aliases"] = cfg.system.type_names
+        if cfg.vp is not None:
+            post_spec["vp_names"] = list(cfg.vp.vp_names)
+        self._apply_sampling_trajectory_format(post_spec, plan)
+        self._apply_post_runtime_options(post_spec)
+        return post_spec
+
+    def _build_xz_task(
+        self,
+        plan: Any,
+        post_spec: Dict[str, Any],
+        *,
+        archive_trajectory: bool,
+    ) -> TaskSpec:
+        """Free-CG sampling task whose post step runs on the replica's allocation."""
+        cfg = self.config
+        cpu, min_cores, preferred = self._elastic_core_bounds(cfg.sampling.ncores)
+        return TaskSpec(
+            task_class="xz",
+            frame_id=None,
+            run_dir=str(plan.run_dir.resolve()),
+            cpu_cores=cpu,
+            min_cores=min_cores,
+            preferred_cores=preferred,
+            sim_input=plan.input_script_path.name,
+            sim_backend=cfg.sampling.sim_backend,
+            sim_var=dict(cfg.sampling.sim_var),
+            post_spec=post_spec,
+            post_exec={"mode": "mpi"},
+            archive_trajectory=archive_trajectory,
+            trajectory_files=[str(plan.trajectory_path.relative_to(plan.run_dir))],
+            single_host_only=False,
+        )
+
+    def _write_final_forcefield(self) -> Path:
+        """LAMMPS bundle and pickle of the forcefield after the last update."""
+        final_dir = self.output_dir / "final_ff"
+        self._write_forcefield(final_dir)
+        self._snapshot_forcefield(final_dir)
+        return final_dir
+
+    def _resume(self, start_epoch: int) -> None:
+        """Restore the state completed by epoch ``start_epoch - 1``."""
+        ff_dir = self.output_dir / f"iter_{start_epoch - 1:04d}" / "ff"
+        self._load_workflow_checkpoint(ff_dir)
+        self.trainer = self._build_trainer()
+        logger.info("Resuming from epoch %d (loaded %s)", start_epoch, ff_dir)
 
     def _build_aa_data_strategy(self) -> AAStats | Callable[..., AAStats]:
         """Build AA-reference data as a constant object or per-epoch callable."""
@@ -310,8 +350,8 @@ class SamplingWorkflow(BaseWorkflow):
                     payload = pickle.load(fh)
                 return AAStats.from_payload(
                     payload,
-                    grad_key="energy_grad_AA",
-                    hess_key="d2U_AA",
+                    grad_key=_AA_GRAD_KEY,
+                    hess_key=_AA_HESS_KEY,
                     need_hessian=need_hessian,
                     label=f"AA data at {cache_path!s}",
                     expected_gradient_convention=expected_gradient_convention,
@@ -379,89 +419,16 @@ class SamplingWorkflow(BaseWorkflow):
         """Write the current runtime forcefield bundle under *ff_dir*."""
         return self._write_lammps_forcefield_bundle(ff_dir)
 
-    def _snapshot_forcefield(self, ff_dir: Path, forcefield: Optional[Forcefield] = None) -> Path:
-        """Pickle a deep-copy of the forcefield for MPI engine consumption."""
-        snapshot_path = ff_dir / "forcefield_snapshot.pkl"
-        ff_dir.mkdir(parents=True, exist_ok=True)
-        with open(snapshot_path, "wb") as fh:
-            pickle.dump(
-                copy.deepcopy(self.forcefield if forcefield is None else forcefield), fh,
-                protocol=pickle.HIGHEST_PROTOCOL,
-            )
-        return snapshot_path
+    def _checkpoint_state(self) -> Dict[str, Any]:
+        state: Dict[str, Any] = {"scheduler_state": self.scheduler.state_dict()}
+        if self.sampler is not None:
+            state["sampler_state"] = self.sampler.state_dict()
+        return state
 
-    def _snapshot_optimizer(self, ff_dir: Path) -> Path:
-        """Persist optimizer state so Adam/AdamW resume keeps its moments.
-
-        Why: Newton resumes cleanly from ``L`` alone, but stateful optimizers
-        (Adam, AdamW, RMSprop) carry moment buffers that define the effective
-        step size.  Without this snapshot, resume silently restarts from
-        zero-moment and disrupts convergence.
-        How to apply: call per-epoch next to ``_snapshot_forcefield``; pair
-        with ``_load_optimizer_snapshot`` in the workflow's resume branch.
-        """
-        snapshot_path = ff_dir / "optimizer_snapshot.pkl"
-        ff_dir.mkdir(parents=True, exist_ok=True)
-        trainer = getattr(self, "trainer", None)
-        optimizer = getattr(trainer, "optimizer", self.optimizer)
-        with open(snapshot_path, "wb") as fh:
-            pickle.dump(optimizer.state_dict(), fh,
-                        protocol=pickle.HIGHEST_PROTOCOL)
-        return snapshot_path
-
-    def _write_workflow_checkpoint(self, ff_dir: Path) -> Path:
-        """Persist the completed-epoch state used for workflow resume."""
-        snapshot_path = ff_dir / "workflow_checkpoint.pkl"
-        ff_dir.mkdir(parents=True, exist_ok=True)
-        trainer = getattr(self, "trainer", None)
-        optimizer = getattr(trainer, "optimizer", self.optimizer)
-        payload: Dict[str, Any] = {
-            "forcefield": copy.deepcopy(self.forcefield),
-            "optimizer_state": optimizer.state_dict(),
-            "workflow_rng_state": self.workflow_rng.getstate(),
-        }
-        sampler = getattr(self, "sampler", None)
-        if sampler is not None and hasattr(sampler, "state_dict"):
-            payload["sampler_state"] = sampler.state_dict()
-        scheduler = getattr(self, "scheduler", None)
-        if scheduler is not None and hasattr(scheduler, "state_dict"):
-            payload["scheduler_state"] = scheduler.state_dict()
-        with open(snapshot_path, "wb") as fh:
-            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        return snapshot_path
-
-    def _load_workflow_checkpoint(self, ff_dir: Path) -> Path:
-        """Restore a completed-epoch state written by :meth:`_write_workflow_checkpoint`."""
-        snapshot_path = ff_dir / "workflow_checkpoint.pkl"
-        if not snapshot_path.exists():
-            raise FileNotFoundError(f"Workflow checkpoint {snapshot_path} not found.")
-        with open(snapshot_path, "rb") as fh:
-            payload = pickle.load(fh)
-        self.forcefield = payload["forcefield"]
-        self.optimizer = self._build_optimizer(self.forcefield)
-        self.optimizer.load_state_dict(payload["optimizer_state"])
-        self.workflow_rng.setstate(payload["workflow_rng_state"])
-        sampler = getattr(self, "sampler", None)
-        sampler_state = payload.get("sampler_state")
-        if sampler is not None and sampler_state is not None and hasattr(sampler, "load_state_dict"):
-            sampler.load_state_dict(sampler_state)
-        scheduler = getattr(self, "scheduler", None)
-        scheduler_state = payload.get("scheduler_state")
-        if scheduler is not None and scheduler_state is not None and hasattr(scheduler, "load_state_dict"):
-            scheduler.load_state_dict(scheduler_state)
-        return snapshot_path
-
-    def _load_optimizer_snapshot(self, snapshot_path: Path) -> None:
-        """Restore optimizer state written by :meth:`_snapshot_optimizer`.
-
-        Silently tolerates a missing file (pre-snapshot runs) — resume then
-        degrades to zero-moment init, same as before this helper existed.
-        """
-        if not snapshot_path.exists():
-            return
-        with open(snapshot_path, "rb") as fh:
-            state = pickle.load(fh)
-        self.optimizer.load_state_dict(state)
+    def _restore_checkpoint_state(self, checkpoint: Dict[str, Any]) -> None:
+        self.scheduler.load_state_dict(checkpoint["scheduler_state"])
+        if self.sampler is not None:
+            self.sampler.load_state_dict(checkpoint["sampler_state"])
 
     def _elastic_core_bounds(
         self, explicit_ncores: Optional[int],
@@ -494,82 +461,30 @@ class SamplingWorkflow(BaseWorkflow):
 
         Returns ``AAStats`` for the provided forcefield.
         """
-        cfg = self.config
         work_dir.mkdir(parents=True, exist_ok=True)
-        ff_snapshot_path = self._snapshot_forcefield(work_dir / "ff", forcefield)
         output_file = work_dir / "aa_stats.pkl"
-        trajectories = [str(self._resolve_config_path(t)) for t in cfg.aa_ref.trajectory_files]
-        if not trajectories:
-            raise ValueError("aa_ref.trajectory_files is required to compute AA statistics.")
-        topology_path = self._resolve_config_path(cfg.system.topology_file)
-        if topology_path is None:
-            raise ValueError("system.topology_file is required to compute AA statistics.")
-
-        spec: Dict[str, Any] = {
-            "work_dir": str(work_dir),
-            "forcefield_path": str(ff_snapshot_path),
-            "topology": str(topology_path),
-            "trajectory": trajectories,
-            "trajectory_format": cfg.aa_ref.trajectory_format,
-            "exclude_bonded": cfg.system.exclude_bonded,
-            "exclude_option": cfg.system.exclude_option,
-            "cutoff": cfg.system.cutoff,
-            "steps": [
-                {
-                    "step_mode": cfg.training.method,
-                    "need_hessian": need_hessian,
-                    "output_file": str(output_file),
-                }
-            ],
+        step: Dict[str, Any] = {
+            "step_mode": self.config.training.method,
+            "need_hessian": need_hessian,
+            "output_file": str(output_file),
         }
-        self._apply_rem_statistics_options(spec["steps"][0])
-        # AA-ref topology / alias overrides (from parser resolution)
-        if cfg.aa_ref.ref_topo is not None:
-            spec["topology"] = str(self._resolve_config_path(cfg.aa_ref.ref_topo))
-        if cfg.aa_ref.ref_resolved_aliases is not None:
-            spec["atom_type_name_aliases"] = cfg.aa_ref.ref_resolved_aliases
-        elif cfg.system.type_names is not None:
-            spec["atom_type_name_aliases"] = cfg.system.type_names
-        if cfg.aa_ref.ref_has_vp and cfg.vp is not None:
-            spec["vp_names"] = list(cfg.vp.vp_names)
-        if cfg.aa_ref.every != 1:
-            spec["every"] = cfg.aa_ref.every
-        if cfg.aa_ref.skip_frames > 0:
-            spec["frame_start"] = cfg.aa_ref.skip_frames
-        if cfg.aa_ref.n_frames > 0:
-            spec["frame_end"] = cfg.aa_ref.skip_frames + cfg.aa_ref.n_frames
+        self._apply_rem_statistics_options(step)
+        spec = self._aa_reference_spec(
+            work_dir=work_dir,
+            forcefield_path=self._snapshot_forcefield(work_dir / "ff", forcefield),
+            steps=[step],
+        )
         if noise_spec is not None:
             spec["noise"] = dict(noise_spec)
-        self._apply_post_runtime_options(spec)
-
-        run_post(
-            spec,
-            self.resource_pool,
-            run_dir=work_dir,
-            python_exe=cfg.scheduler.python_exe or None,
-        )
-        if not output_file.exists():
-            raise RuntimeError(
-                f"AA post-processing produced no output at {output_file}"
-            )
-        with open(output_file, "rb") as fh:
-            payload = pickle.load(fh)
+        aa_stats = self._run_post(spec, output_file)
         return AAStats.from_payload(
-            payload,
-            grad_key="energy_grad_avg",
-            hess_key="d2U_avg",
+            aa_stats,
+            grad_key=_AA_GRAD_KEY,
+            hess_key=_AA_HESS_KEY,
             need_hessian=need_hessian,
             label=f"AA engine result at {output_file!s}",
             expected_gradient_convention=gradient_convention,
         )
-
-    def _apply_post_runtime_options(self, spec: Dict[str, Any]) -> None:
-        if self.config.sampling.perf_trace:
-            spec["perf_trace"] = True
-            interval = self.config.sampling.extras.get("heartbeat_interval", 25)
-            spec["heartbeat_interval"] = int(interval)
-        if bool(self.config.sampling.extras.get("perf_trace_all_ranks", False)):
-            spec["perf_trace_all_ranks"] = True
 
     def _energy_mask_runtime_spec(self) -> Optional[dict[str, dict[str, float | None]]]:
         raw = self.config.training.extras.get("energy_mask")

@@ -3,9 +3,8 @@
 
 from __future__ import annotations
 
-import pickle
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Sequence
 
 import numpy as np
 
@@ -15,27 +14,7 @@ except ImportError:  # Python < 3.11
     from typing_extensions import TypedDict, NotRequired
 
 from ..base import BaseTrainer
-from .rem import EnsembleBatch
-
-
-def _load_array_file(path: Path, *, preferred_keys: Sequence[str]) -> np.ndarray:
-    """Load a single array from .npy/.npz, using preferred keys for .npz files."""
-    suffix = path.suffix.lower()
-    if suffix == ".npy":
-        return np.load(path, allow_pickle=False)
-    if suffix == ".npz":
-        with np.load(path, allow_pickle=False) as payload:
-            files = list(payload.files)
-            for key in preferred_keys:
-                if key in files:
-                    return payload[key]
-            if len(files) == 1:
-                return payload[files[0]]
-            raise ValueError(
-                f"{path} must contain exactly one array or one of: "
-                + ", ".join(repr(key) for key in preferred_keys)
-            )
-    raise ValueError(f"{path} must be a .npy or .npz file, got suffix {path.suffix!r}.")
+from .rem import EnsembleBatch, _load_array_file, _load_energy_grad_frame
 
 
 def load_reweighted_mse_stacks(
@@ -85,30 +64,11 @@ def load_reweighted_mse_stacks(
     bin_blocks: list[np.ndarray] = []
     grad_blocks: list[np.ndarray] = []
     weight_blocks: list[np.ndarray] = []
-    n_params_ref: Optional[int] = None
 
     for bin_path, grad_path, weight_path in zip(bin_paths, grad_paths, weight_paths):
-        with open(grad_path, "rb") as handle:
-            payload = pickle.load(handle)
-        if "energy_grad_frame" not in payload:
-            raise KeyError(
-                f"{grad_path} does not contain 'energy_grad_frame'. "
-                "Expected a reduce_stack=True post-processing output."
-            )
-        grad_frame = np.asarray(payload["energy_grad_frame"], dtype=np.float64)
-        if grad_frame.ndim != 2:
-            raise ValueError(
-                f"{grad_path} energy_grad_frame must be 2-D (n_frames, n_params); "
-                f"got shape {grad_frame.shape}."
-            )
-        if n_params_ref is None:
-            n_params_ref = int(grad_frame.shape[1])
-        elif grad_frame.shape[1] != n_params_ref:
-            raise ValueError(
-                "All energy_grad_frame arrays must have the same n_params. "
-                f"Expected {n_params_ref}, got {grad_frame.shape[1]} in {grad_path}."
-            )
-
+        grad_frame = _load_energy_grad_frame(
+            grad_path, grad_blocks[0].shape[1] if grad_blocks else None
+        )
         bin_idx_raw = _load_array_file(
             bin_path,
             preferred_keys=("CG_bin_idx_frame", "bin_idx_CG_frame", "bin_idx"),
@@ -274,11 +234,6 @@ class MSETrainerAnalytic(BaseTrainer):
         "update": "np.ndarray; shape (n_params,); optimizer update if apply_update=True else zeros_like(grad)",
         "meta": "dict; diagnostics (step_index, gauge_shift, frame_weight_source, grad_norm, update_norm, ...)",
     }
-
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with `batch` and `return` schema for introspection."""
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
 
     @staticmethod
     def make_batch(

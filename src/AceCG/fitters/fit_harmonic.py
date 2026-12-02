@@ -8,12 +8,11 @@ table, analogous to ``BSplineTableFitter`` and
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
-from .base import BaseTableFitter, TABLE_FITTERS
+from .base import BaseTableFitter
 from ..potentials.harmonic import HarmonicPotential
 from ..io.tables import find_equilibrium, parse_lammps_table
 
@@ -28,10 +27,6 @@ class HarmonicTableFitter(BaseTableFitter):
 
     def __init__(self, *, typ3: Optional[str] = None, **_overrides):
         self._typ3 = typ3
-
-    def profile_name(self) -> str:
-        """Return this fitter's registry profile name."""
-        return "harmonic"
 
     def fit(
         self,
@@ -62,7 +57,3 @@ class HarmonicTableFitter(BaseTableFitter):
         return HarmonicPotential(
             typ1, typ2, k, eq, cutoff=float(r[-1]), typ3=self._typ3,
         )
-
-
-# register
-TABLE_FITTERS.register("harmonic", lambda **kw: HarmonicTableFitter(**kw))

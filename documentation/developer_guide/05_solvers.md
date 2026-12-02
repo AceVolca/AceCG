@@ -49,7 +49,6 @@ A solver should not own:
 | Method | Meaning |
 |---|---|
 | `__init__(forcefield, logger=None)` | Deep-copy and own a `Forcefield` |
-| `schema()` | Describe the input/output dict contract |
 | `get_params()` | Return the current full parameter vector |
 | `update_forcefield(params)` | Write the full parameter vector back to the owned `Forcefield` |
 | `solve(batch)` | Abstract one-shot solve entry point |

@@ -667,8 +667,7 @@ class MPIComputeEngine:
     digest of computed distances / angles / dihedrals.
     """
 
-    def __init__(self, serial_threshold: int = 10, *, comm=None) -> None:
-        self._serial_threshold = serial_threshold
+    def __init__(self, *, comm=None) -> None:
         self.comm = comm
 
     def compute(
@@ -743,8 +742,9 @@ class MPIComputeEngine:
         frame_id, positions, box, reference_forces = _unpack_frame(frame)
         # Normalize both single frames and same-frame batches to one flat sample
         # axis. Single-frame chunks are later passed back as the original 2D
-        # shape to preserve the public compute() contract.
-        positions_arr = np.asarray(positions, dtype=np.float64)
+        # shape to preserve the public compute() contract. No dtype cast here:
+        # pair search and frame geometry both cast to float32 themselves.
+        positions_arr = np.asarray(positions)
         if positions_arr.ndim == 2 and positions_arr.shape[-1] == 3:
             sample_shape: Tuple[int, ...] = ()
             n_samples = 1
@@ -803,11 +803,25 @@ class MPIComputeEngine:
             else forcefield_snapshot.key_mask
         )
         ff_keys = list(forcefield_snapshot.keys())
+        # Reducer geometry requirements are merged into the mask before the
+        # frame loop (run_post). Pair requirements already reach
+        # ``pair_type_list``; bonded style detection must likewise see
+        # masked-in keys the forcefield itself does not carry (for example
+        # distribution-only bond/angle/dihedral keys requested by an rdf
+        # step). For ordinary specs mask keys are a subset of forcefield keys,
+        # so this changes nothing.
+        if isinstance(active_geometry_mask, dict):
+            known = set(ff_keys)
+            style_keys = ff_keys + [
+                key for key in active_geometry_mask if key not in known
+            ]
+        else:
+            style_keys = ff_keys
 
         build_pairs = bool(pair_type_list) and pair_cutoff is not None
-        build_bonds = _has_enabled_style(ff_keys, active_geometry_mask, "bond")
-        build_angles = _has_enabled_style(ff_keys, active_geometry_mask, "angle")
-        build_dihedrals = _has_enabled_style(ff_keys, active_geometry_mask, "dihedral")
+        build_bonds = _has_enabled_style(style_keys, active_geometry_mask, "bond")
+        build_angles = _has_enabled_style(style_keys, active_geometry_mask, "angle")
+        build_dihedrals = _has_enabled_style(style_keys, active_geometry_mask, "dihedral")
 
         pair_cache = pair_cache_override if build_pairs else None
         pair_search_skin = neighbor_skin if neighbor_mode in {"skin", "chunk"} else 0.0
@@ -854,10 +868,7 @@ class MPIComputeEngine:
             )
             if rebuild_neighbor:
                 if neighbor_mode == "skin" and neighbor_reference_positions is not None:
-                    ref_positions_arr = np.asarray(
-                        neighbor_reference_positions,
-                        dtype=np.float64,
-                    )
+                    ref_positions_arr = np.asarray(neighbor_reference_positions)
                     if ref_positions_arr.ndim == 2 and ref_positions_arr.shape == (n_atoms, 3):
                         ref_positions = ref_positions_arr
                     elif (
@@ -1955,7 +1966,7 @@ class MPIComputeEngine:
 
 def build_default_engine(*, comm=None) -> MPIComputeEngine:
     """Create the default one-pass compute engine."""
-    return MPIComputeEngine(serial_threshold=10, comm=comm)
+    return MPIComputeEngine(comm=comm)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,139 @@
+schema_version: acecg.pipeline.v1
+system: dppc_10site
+purpose: [trajmap, optimal_forcemap, FM, REM, VP_growth, CD-REM, IB/IBI stress branch]
+run_root: experiments/prod/dppc_10site_REPLACE
+seeds:
+  fm: 24009
+  rem_workflow: 30847
+  rem_velocity: 32481
+  rem_langevin: 2535
+  vp_orientation: 30221
+  cdrem_workflow: 15390
+  cdrem_velocity: 28474
+  cdrem_langevin: 30969
+stages:
+  - id: validate_sources
+    needs: []
+    command: >-
+      python scripts/validate_pipeline_inputs.py
+      configs/pipelines/dppc_10site/pipeline.yaml
+      --output RUN_ROOT/results/source_validation.json
+    checks:
+      - NVT.tpr and NVT.trr resolve through relative links
+      - 2001 force-bearing frames
+      - 4608 DPPC molecules and 1194360 AA atoms
+      - mapping compiles to 46080 sites with 7 atom types
+    outputs: [results/source_validation.json]
+  - id: trajmap_forcemap
+    needs: [validate_sources]
+    config: trajmap_forcemap.acg
+    command: acg-trajmap trajmap_forcemap.acg
+    contract:
+      frames: 2001
+      mapping_sites_per_molecule: 10
+      force_map: optimal_linear
+      force_map_scope: per_template
+      constraints: h-bonds
+      constraint_algorithm: LINCS
+      backend_parity: native_vs_osqp
+      total_force_conservation: required
+    outputs:
+      - results/trajmap/cg.trr
+      - results/trajmap/cg.data
+      - results/trajmap/force_map.npz
+  - id: force_matching
+    needs: [trajmap_forcemap]
+    config: fm.acg
+    command: acg-fm fm.acg
+    model:
+      pair: {keys: 28, coefficients_per_key: 24}
+      bond: {keys: 7, coefficients_per_key: 12}
+      angle: {keys: 7, coefficients_per_key: 24}
+      dihedral: {keys: 4, coefficients_per_key: 36, boundary: periodic}
+      total_coefficients: 1068
+    acceptance:
+      mpi_serial_sufficient_statistics: equal
+      finite_solution: true
+    outputs: [results/fm/tables]
+  - id: initialize_rem
+    needs: [force_matching]
+    command: >-
+      python scripts/materialize_dppc_forcefield.py init-rem
+      --tables RUN_ROOT/results/fm/tables
+      --template configs/pipelines/dppc_10site/real.settings.template
+      --lammps-input data/dppc_10site/lammps/in.rem.lmp
+      --output RUN_ROOT/results/rem/system
+    outputs: [results/rem/system/system.settings, results/rem/system/in.rem.lmp]
+  - id: rem
+    needs: [initialize_rem]
+    config: rem.acg
+    command: acg-rem rem.acg
+    epochs: 200
+    checkpoint: every_completed_epoch
+    acceptance: [sampling, MPI_post, update, restart]
+  - id: select_rem_baseline
+    needs: [rem]
+    command: >-
+      python scripts/materialize_dppc_forcefield.py select-rem
+      --training-root RUN_ROOT/results/rem/training
+      --output RUN_ROOT/results/rem/baseline
+    criterion: minimum REM/grad_norm in scalars.tsv; earliest epoch breaks ties
+    contract: copy the sampled bundle iter_N/ff/ whose gradient was measured
+  - id: inverse_boltzmann
+    needs: [initialize_rem]
+    config: ib.acg
+    command: acg-ib ib.acg
+    contract: >-
+      distributed rdf pass over all 2001 mapped frames for the 46 keys, then an
+      inverse-Boltzmann fit of the FM-initialized force basis
+    outputs: [results/ib/aa_precompute/aa_distributions.pkl, results/ib/ff/system.settings]
+  - id: ibi
+    needs: [inverse_boltzmann]
+    config: ibi.acg
+    command: acg-ibi ibi.acg
+    epochs: 50
+    purpose: large-system IBI stress test on the REM sampling input
+    outputs: [results/ibi/final_ff/system.settings]
+  - id: vp_growth
+    needs: [select_rem_baseline, trajmap_forcemap]
+    config: vp_growth.acg
+    command: acg-vpgrower vp_growth.acg
+    model:
+      mass_amu: 72
+      carrier: NC3
+      bond: {r0_angstrom: 2.0, k_inner: 5.0, k_outer: 2.0}
+      angle: {types: [VP, NC3, PO4], k: 1.0, theta0_degrees: 135.0}
+      dihedral: {types: [VP, NC3, PO4, GL1], initial: flat_periodic, cut_degrees: [170, 180]}
+      pair: {count: 8, potential: "2*(4-r)^2 for r<4 A; zero otherwise"}
+      clash: {minimum_distance_angstrom: 1.0, maximum_passes: 12}
+    outputs: [results/vp_growth/vp_topology.data, results/vp_growth/latent.settings]
+  - id: initialize_cdrem
+    needs: [vp_growth, select_rem_baseline]
+    command: >-
+      python scripts/materialize_dppc_forcefield.py init-cdrem
+      --baseline RUN_ROOT/results/rem/baseline
+      --latent RUN_ROOT/results/vp_growth
+      --template configs/pipelines/dppc_10site/combined.settings.template
+      --lammps-input data/dppc_10site/lammps/in.cdrem.xz.lmp data/dppc_10site/lammps/in.cdrem.zbx.lmp
+      --output RUN_ROOT/results/cdrem/system
+    outputs: [results/cdrem/system/system.settings, results/cdrem/system/in.cdrem.xz.lmp]
+  - id: cdrem
+    needs: [initialize_cdrem]
+    config: cdrem.acg
+    command: acg-cdrem cdrem.acg
+    epochs: 50
+    acceptance:
+      scope: workflow_correctness_not_300_epoch_scientific_convergence
+      gates: [xz_sampling, conditioned_sampling, MPI_post, update, restart]
+resources:
+  cluster: midway3
+  environment: acg
+  trajmap_forcemap: {nodes: 1, mpi: true}
+  force_matching: {nodes: 1, mpi: true}
+  rem: {nodes: 1, ncores: 48}
+  vp_growth: {nodes: 1, mpi: true}
+  cdrem: {nodes: 1, xz_ncores: 48, zbx_ncores_each: 16}
+production_policy:
+  smoke_before_full: true
+  generated_outputs: run_root_only
+  historical_experiment_products_migrated: false

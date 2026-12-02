@@ -1,10 +1,13 @@
 # AceCG/topology/cgmap_builder.py
 """Author a mapping YAML — the write side of :mod:`AceCG.topology.cgmap`.
 
-This is the port of OpenMSCG's ``cgyaml`` CLI. The input is one *bead table* per
-residue name plus a real AA topology; the output is the ``site-types`` +
-``system`` document that :class:`~AceCG.topology.cgmap.CGMapSpec` compiles, with
-an optional ``cg-topology`` block carrying CG bonded terms.
+This is the port of OpenMSCG's ``cgyaml`` CLI (``acg-cgyaml`` in
+:mod:`AceCG.workflows.cgyaml` is its command line). The input is one *bead
+table* per residue name, optionally a protein bead table by residue position
+(:func:`protein_sites`), plus a real AA topology; the output is the
+``site-types`` + ``system`` document that
+:class:`~AceCG.topology.cgmap.CGMapSpec` compiles, with an optional
+``cg-topology`` block carrying CG bonded terms.
 
 Bead tables
 -----------
@@ -48,16 +51,22 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import yaml
 
+from .cgmap import _cg_topology_templates, _is_residue_form
+
 
 __all__ = [
     "BeadTable",
     "SiteSpec",
     "bead_table_from_names",
+    "build_cgyaml_mapping",
     "build_mapping",
     "build_mapping_from_sites",
+    "build_mapping_from_solution",
+    "combine_mappings",
     "derive_angles_from_bonds",
     "parse_bead_table",
     "parse_gromacs_itp",
+    "protein_sites",
     "write_mapping_yaml",
 ]
 
@@ -512,6 +521,205 @@ def build_mapping_from_sites(
     if cg_topology:
         mapping["cg-topology"] = dict(cg_topology)
     return mapping
+
+
+def protein_sites(
+    universe: Any,
+    table: BeadTable,
+    *,
+    prefix: str = "",
+    loop: Optional[int] = None,
+) -> List[SiteSpec]:
+    """Protein sites from a bead table of protein *residue* positions.
+
+    This is ``cgyaml``'s protein rule. A protein bead table has the
+    ``*_mapping.txt`` layout of :func:`parse_bead_table`, but its lists hold
+    0-based positions among the topology's protein residues (not resids), and
+    each bead takes every atom of its residues.
+
+    Parameters
+    ----------
+    universe : MDAnalysis.Universe
+        AA topology; ``select_atoms("protein")`` defines the residue positions.
+    table : BeadTable
+        Bead name → residue positions.
+    prefix : str, default ""
+        Prepended to every bead name (``cgyaml --prefix``).
+    loop : int, optional
+        Residues per repeat of the pattern, e.g. per chain of a homomultimer
+        (``cgyaml --loop``): the table describes residues ``0 .. loop - 1`` and
+        is applied to every block of ``loop`` residues. Must divide the protein
+        residue count.
+
+    Returns
+    -------
+    list of (str, list of int)
+        One site per bead per repeat, ordered by first residue as ``cgyaml``
+        orders them, ready for :func:`build_mapping_from_sites`.
+    """
+    residues = universe.select_atoms("protein").residues
+    n_residues = len(residues)
+    if n_residues == 0:
+        raise ValueError("a protein bead table was given but the topology has no protein residues.")
+    period = n_residues if loop is None else int(loop)
+    if period < 1 or n_residues % period:
+        raise ValueError(
+            f"loop={loop} must be a positive divisor of the {n_residues} protein residues."
+        )
+    highest = max(local[-1] for _, local in table)
+    if highest >= period:
+        raise ValueError(
+            f"protein bead table references residue position {highest} but each repeat "
+            f"has {period} residue(s)."
+        )
+    beads = sorted(table, key=lambda bead: bead[1][0])
+    atoms_of = [residue.atoms.indices for residue in residues]
+    return [
+        (prefix + name, np.concatenate([atoms_of[start + r] for r in local]).tolist())
+        for start in range(0, n_residues, period)
+        for name, local in beads
+    ]
+
+
+def build_cgyaml_mapping(
+    universe: Any,
+    residue_tables: Mapping[str, BeadTable],
+    *,
+    protein_table: Optional[BeadTable] = None,
+    protein_prefix: str = "",
+    protein_loop: Optional[int] = None,
+) -> Dict[str, Any]:
+    """The mapping OpenMSCG's ``cgyaml`` writes for residue and protein tables.
+
+    Residue tables go through :func:`build_mapping` (one group per contiguous
+    run, the fix described in the module docstring); the protein table goes
+    through :func:`protein_sites` and :func:`build_mapping_from_sites` as one
+    molecule. As in ``cgyaml``, sites within a residue are ordered by their
+    first atom, groups by their first atom, centre-of-mass ``x-weight`` and
+    unit ``f-weight``.
+
+    Parameters
+    ----------
+    universe : MDAnalysis.Universe
+        AA topology with residue names and masses.
+    residue_tables : mapping
+        ``{residue name: BeadTable}`` with within-residue atom indices.
+    protein_table : BeadTable, optional
+        Protein bead table by residue position, see :func:`protein_sites`.
+    protein_prefix, protein_loop
+        Passed to :func:`protein_sites` as ``prefix`` and ``loop``.
+
+    Returns
+    -------
+    dict
+        ``{"site-types": ..., "system": [...]}``.
+    """
+    parts: List[Dict[str, Any]] = []
+    if protein_table is not None:
+        sites = protein_sites(universe, protein_table, prefix=protein_prefix, loop=protein_loop)
+        parts.append(build_mapping_from_sites(universe, [sites]))
+    if residue_tables:
+        ordered = {
+            name: sorted(table, key=lambda bead: bead[1][0])
+            for name, table in residue_tables.items()
+        }
+        parts.append(build_mapping(universe, ordered))
+    if not parts:
+        raise ValueError("no bead table given; nothing to map.")
+    mapping = combine_mappings([(part, 0) for part in parts])
+    mapping["system"].sort(key=lambda group: group["anchor"])
+    return mapping
+
+
+def build_mapping_from_solution(
+    universe: Any,
+    solution: Any,
+    item_atom_indices: Sequence[Union[int, Sequence[int]]],
+    *,
+    site_prefix: str = "CG",
+    x_weight: str = "ones",
+    force_policy: str = "sum",
+    item_masses: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Expand an optimized item grouping into a mapping document.
+
+    ``item_atom_indices[i]`` lists the AA atoms represented by optimized item
+    ``i`` (one C-alpha, or every atom of one residue). Each solution group
+    becomes one site ``<site_prefix><NNNN>`` holding the atoms of its items, and
+    :func:`build_mapping_from_sites` writes the document, so authored and
+    hand-written maps share one serialization path. ``item_masses`` gives each
+    site the summed mass of its items in a ``cg-topology`` block; with C-alpha
+    items that is the whole-residue mass, which the site's atoms alone lack.
+    ``force_policy`` is ``"sum"`` (unit force weights) or ``"none"``.
+    """
+    items = [np.atleast_1d(np.asarray(indices, dtype=np.int64)) for indices in item_atom_indices]
+    sites: List[SiteSpec] = [
+        (f"{site_prefix}{site:04d}", np.concatenate([items[item] for item in group]).tolist())
+        for site, group in enumerate(solution.groups, start=1)
+    ]
+    cg_topology = None
+    if item_masses is not None:
+        masses = np.asarray(item_masses, dtype=np.float64)
+        names = [name for name, _ in sites]
+        cg_topology = {
+            "molecule": {
+                "names": names,
+                "types": list(names),
+                "masses": [float(np.sum(masses[group])) for group in solution.groups],
+                "charges": [0.0] * len(sites),
+            }
+        }
+    return build_mapping_from_sites(
+        universe,
+        [sites],
+        cg_topology=cg_topology,
+        x_weight=x_weight,
+        f_weight={"sum": 1.0, "none": 0.0}[force_policy],
+    )
+
+
+def combine_mappings(
+    parts: Sequence[Tuple[Mapping[str, Any], int]],
+) -> Dict[str, Any]:
+    """Place mapping documents side by side as the molecule blocks of one system.
+
+    Each ``(mapping, atom_offset)`` part contributes its ``site-types`` and its
+    ``system`` groups, with every group ``anchor`` moved by ``atom_offset`` —
+    the index of the part's first atom in the combined AA topology. This is how
+    two subunit mappings learned on separate monomer topologies become the
+    mapping of the complex they form: ``[(beta, 0), (alpha, n_beta_atoms)]``.
+    Site-type names must not collide unless their definitions agree.
+    Molecule-form ``cg-topology`` templates are kept per group; residue-form
+    blocks name residues across groups and are not combined here.
+    """
+    site_types: Dict[Any, Any] = {}
+    system: List[Dict[str, Any]] = []
+    templates: List[Any] = []
+    for mapping, atom_offset in parts:
+        for name, entry in mapping["site-types"].items():
+            if name in site_types and site_types[name] != entry:
+                raise ValueError(
+                    f"site type {name!r} is defined differently in two combined mappings."
+                )
+            site_types[name] = entry
+        groups = mapping["system"]
+        system.extend(
+            {**group, "anchor": int(group.get("anchor", 0)) + int(atom_offset)}
+            for group in groups
+        )
+        block = mapping.get("cg-topology")
+        if not block:
+            templates.extend([{}] * len(groups))
+        elif _is_residue_form(block):
+            raise ValueError("residue-form cg-topology blocks cannot be combined.")
+        else:
+            templates.extend(
+                template or {} for template in _cg_topology_templates(block, n_groups=len(groups))
+            )
+    combined: Dict[str, Any] = {"site-types": site_types, "system": system}
+    if any(templates):
+        combined["cg-topology"] = {"groups": templates}
+    return combined
 
 
 def derive_angles_from_bonds(

@@ -723,6 +723,8 @@ def init_rdf_state(
         interaction_keys=interaction_keys,
         mode_by_key=mode_by_key,
         cutoff=float(step["_resolved_cutoff"]),
+        pair_r_min=float(step.get("pair_r_min", 0.0)),
+        bond_r_min=float(step.get("bond_r_min", 0.0)),
         r_max=None if step.get("r_max") is None else float(step["r_max"]),
         nbins_pair=int(step.get("nbins_pair", 200)),
         nbins_bond=int(step.get("nbins_bond", 200)),

@@ -77,10 +77,6 @@ class L0InteractionTrainerAnalytic(BaseTrainer):
         self.L0_lambda = float(L0_lambda)
         self.cost_weights = dict(cost_weights or {})
 
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
-
     @staticmethod
     def make_batch(*, step_index: int = 0, L0_lambda: Optional[float] = None) -> L0Batch:
         batch: L0Batch = {"step_index": int(step_index)}

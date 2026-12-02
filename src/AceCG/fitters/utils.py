@@ -29,16 +29,6 @@ def _gaussian_basis_dr(r: np.ndarray, r0: np.ndarray, sigma: np.ndarray) -> np.n
     return (-(r - r0) / (sigma**2)) * B
 
 
-def _model_from_params(r, params):
-    A, r0, sig = _unpack_params(params)
-    return _gaussian_basis(r, r0, sig) @ A
-
-
-def _model_dr_from_params(r, params):
-    A, r0, sig = _unpack_params(params)
-    return _gaussian_basis_dr(r, r0, sig) @ A
-
-
 def _init_grid(
     r: np.ndarray,
     V: np.ndarray,

@@ -443,6 +443,60 @@ def test_mpich_backend_ssh(tmp_path, monkeypatch):
     assert "user:0,1,4,5,6" in spec.argv
 
 
+@pytest.mark.parametrize("backend_cls", [OpenMpiBackend, MpichBackend])
+def test_srun_launch_is_exact_for_openmpi_and_mpich(backend_cls, tmp_path, monkeypatch):
+    """Both families share one ``srun --mpi=pmi2`` launch; pin it verbatim."""
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    b = backend_cls("/usr/bin/mpirun")
+    b._srun_path = "/usr/bin/srun"
+    b._slurm_conf = "/etc/slurm/slurm.conf"
+    p = Placement(
+        slices=(HostSlice("h1", (0, 1)), HostSlice("h2", (4, 5, 6))),
+        n_ranks=5,
+    )
+    spec = b.realize(p, ["lmp", "-in", "in.lmp"], tmp_path)
+    assert spec.argv == (
+        "/usr/bin/srun", "--overlap", "--exact", "--mpi=pmi2",
+        "--distribution=arbitrary", "--cpu-bind=map_cpu:0,1,4,5,6",
+        "-n", "5", "lmp", "-in", "in.lmp",
+    )
+    assert spec.env_add == {
+        "SLURM_HOSTFILE": str(tmp_path / "srun_hostfile"),
+        "SLURM_JOB_ID": "12345",
+        "SLURM_CONF": "/etc/slurm/slurm.conf",
+    }
+    assert spec.env_strip_prefixes == ("PMI_", "SLURM_")
+    assert (tmp_path / "srun_hostfile").read_text() == "h1\nh1\nh2\nh2\nh2\n"
+
+
+def test_intel_srun_mode_adds_the_pmi_library(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    b = IntelMpiBackend("/usr/bin/mpirun", launch_mode="srun")
+    b._srun_path = "/usr/bin/srun"
+    b._slurm_conf = "/etc/slurm/slurm.conf"
+    b._libpmi2_path = "/opt/lib/libpmi2.so"
+    p = Placement(slices=(HostSlice("h1", (0, 1)), HostSlice("h2", (0, 1))), n_ranks=4)
+    spec = b.realize(p, ["lmp"], tmp_path)
+    assert spec.argv[:4] == ("/usr/bin/srun", "--overlap", "--exact", "--mpi=pmi2")
+    assert list(spec.env_add) == [
+        "SLURM_HOSTFILE", "SLURM_JOB_ID", "SLURM_CONF", "I_MPI_PMI_LIBRARY",
+    ]
+    assert spec.env_add["I_MPI_PMI_LIBRARY"] == "/opt/lib/libpmi2.so"
+
+
+def test_intel_mpmd_rejects_an_unparseable_nodelist(tmp_path, monkeypatch):
+    """A nodelist parser failure raises instead of silently reordering ranks."""
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "node[01-x]")
+    b = IntelMpiBackend("/usr/bin/mpirun")
+    p = Placement(
+        slices=(HostSlice("node01", (0, 1)), HostSlice("node02", (0, 1))),
+        n_ranks=4,
+    )
+    with pytest.raises(ValueError):
+        b.realize(p, ["lmp"], tmp_path)
+
+
 def test_intel_backend_multi_cpubind_heterogeneous(tmp_path, monkeypatch):
     """Intel SLURM rejects heterogeneous layouts instead of misplacing ranks."""
     monkeypatch.setenv("SLURM_JOB_ID", "12345")

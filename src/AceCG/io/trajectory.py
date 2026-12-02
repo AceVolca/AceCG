@@ -15,6 +15,9 @@ distributed. Three layers, from lowest to highest:
 :class:`MPITrajReader`
     Those steps as one plan object, including the rank-0 scan whose result
     (frame count + XDR offsets) is broadcast so no rank rescans the file.
+
+LAMMPS text dumps are read by :class:`~AceCG.io.lammps_dump.LammpsDumpReader`
+(MDAnalysis semantics, compiled parsing); every other format by MDAnalysis.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from typing import (
 import numpy as np
 import MDAnalysis as mda
 
+from .lammps_dump import LammpsDumpReader, dump_atom_counts, dump_frame_offsets
 from .logger import get_screen_logger
 
 
@@ -240,89 +244,18 @@ def load_dump_positions(trajectory_file: Path) -> np.ndarray:
 
 
 def count_lammpstrj_frames_and_atoms(trj_path: Path) -> Tuple[int, int]:
-    """
-    Count number of frames and atoms per frame for a standard LAMMPS dump (lammpstrj).
-
-    Assumptions:
-      - Each frame starts with:
-            ITEM: TIMESTEP
-            <timestep>
-            ITEM: NUMBER OF ATOMS
-            <natoms>
-            ITEM: BOX BOUNDS ...
-            <3 lines>
-            ITEM: ATOMS ...
-            <natoms lines>
-      - natoms is constant across frames (typical for most MD trajectories).
-
-    Returns
-    -------
-    n_frames : int
-    natoms   : int
-    """
-    n_frames = 0
-    natoms: Optional[int] = None
-
-    with trj_path.open("r", encoding="utf-8", errors="replace") as f:
-        while True:
-            line = f.readline()
-            if not line:
-                break
-
-            if line.startswith("ITEM: TIMESTEP"):
-                # timestep value line
-                if not f.readline():
-                    break
-
-                # NUMBER OF ATOMS
-                line2 = f.readline()
-                if not line2:
-                    break
-                if not line2.startswith("ITEM: NUMBER OF ATOMS"):
-                    raise ValueError(
-                        f"Unexpected format near frame {n_frames}: expected 'ITEM: NUMBER OF ATOMS', got: {line2.strip()}"
-                    )
-                nline = f.readline()
-                if not nline:
-                    break
-                this_natoms = int(nline.strip())
-                if natoms is None:
-                    natoms = this_natoms
-                elif this_natoms != natoms:
-                    raise ValueError(
-                        f"natoms changes across frames: first={natoms}, now={this_natoms} at frame {n_frames}"
-                    )
-
-                # BOX BOUNDS header + 3 lines
-                boxhdr = f.readline()
-                if not boxhdr:
-                    break
-                if not boxhdr.startswith("ITEM: BOX BOUNDS"):
-                    raise ValueError(
-                        f"Unexpected format near frame {n_frames}: expected 'ITEM: BOX BOUNDS', got: {boxhdr.strip()}"
-                    )
-                for _ in range(3):
-                    if not f.readline():
-                        raise ValueError("Unexpected EOF while reading BOX BOUNDS lines")
-
-                # ATOMS header + natoms lines
-                atomshdr = f.readline()
-                if not atomshdr:
-                    break
-                if not atomshdr.startswith("ITEM: ATOMS"):
-                    raise ValueError(
-                        f"Unexpected format near frame {n_frames}: expected 'ITEM: ATOMS', got: {atomshdr.strip()}"
-                    )
-                for _ in range(this_natoms):
-                    if not f.readline():
-                        raise ValueError("Unexpected EOF while reading ATOMS lines")
-
-                n_frames += 1
-
-    if natoms is None:
+    """Frames and the (constant) atom count of a LAMMPS text dump."""
+    offsets = dump_frame_offsets(trj_path)
+    if offsets.size == 0:
         raise ValueError("No frames detected. Is this a valid lammpstrj?")
-
-    return n_frames, natoms
+    counts = dump_atom_counts(trj_path, offsets)
+    changed = np.flatnonzero(counts != counts[0])
+    if changed.size:
+        raise ValueError(
+            f"natoms changes across frames: first={int(counts[0])}, now={int(counts[changed[0]])} "
+            f"at frame {int(changed[0])}"
+        )
+    return int(offsets.size), int(counts[0])
 
 
 def split_lammpstrj(
@@ -550,9 +483,9 @@ def split_lammpstrj_mdanalysis(
 
     # Build Universe
     if topology is None:
-        u = mda.Universe(str(trj_path), format="LAMMPSDUMP")
+        u = mda.Universe(str(trj_path), topology_format="LAMMPSDUMP", format=LammpsDumpReader)
     else:
-        u = mda.Universe(str(topology), str(trj_path), format="LAMMPSDUMP")
+        u = mda.Universe(str(topology), str(trj_path), format=LammpsDumpReader)
 
     n_frames = len(u.trajectory)
     if n_frames == 0:
@@ -805,7 +738,7 @@ def read_lammpstrj_frames(
             custom_atom_fields,
         )
 
-    u = mda.Universe(str(trajectory), format="LAMMPSDUMP")
+    u = mda.Universe(str(trajectory), topology_format="LAMMPSDUMP", format=LammpsDumpReader)
     records: Dict[int, Dict[str, Any]] = {}
     for frame_id in requested:
         ts = u.trajectory[int(frame_id)]
@@ -1008,9 +941,8 @@ def open_universe(
     Parameters
     ----------
     topology : str or Path, optional
-        Topology file. ``None`` uses the first trajectory as its own topology,
-        which XTC/TRR/LAMMPSDUMP all support, while still reading *every* segment
-        as coordinates.
+        Topology file. ``None`` gives an empty topology sized by the first
+        trajectory segment, with *every* segment read as coordinates.
     trajectories : sequence of str or Path
         Trajectory segments in time order; MDAnalysis chains them.
     trajectory_format, topology_format : str, optional
@@ -1033,23 +965,50 @@ def open_universe(
         paths[0] if paths else None,
         explicit_format=trajectory_format,
     )
+    reader_format = trajectory_format
+    segment_format = trajectory_format
+    coordinates: List[Any] = list(paths)
+    if trajectory_format == "LAMMPSDUMP" and not any(
+        path.endswith((".gz", ".bz2")) for path in paths
+    ):
+        # AceCG's own dump reader: MDAnalysis semantics, compiled parsing. A
+        # reader class given as the format bypasses MDAnalysis' chaining, so a
+        # chain names the class per segment.
+        reader_format = segment_format = LammpsDumpReader
+        if len(paths) > 1:
+            coordinates = [(path, LammpsDumpReader) for path in paths]
+            reader_format = None
     if topology is None:
         if not paths:
             raise ValueError("open_universe needs a topology or at least one trajectory.")
-        # `Universe(*paths)` would bind paths[0] as the *topology* and chain only
-        # paths[1:] as coordinates, silently dropping the first segment's frames.
-        # Naming paths[0] twice makes it the topology and keeps every segment in
-        # the coordinate chain.
-        universe = mda.Universe(
-            paths[0], *paths, format=trajectory_format, **universe_kwargs
-        )
+        # The trajectory supplies only coordinates and an atom count, so the
+        # universe is an empty topology of that size with every segment loaded
+        # as coordinates. One rule for every coordinate format: MDAnalysis has
+        # no topology parser for a dump without a type column or a suffix it
+        # cannot guess, and `Universe(*paths)` would bind paths[0] as the
+        # topology and drop the first segment's frames.
+        from MDAnalysis.coordinates.core import reader as coordinate_reader
+
+        if segment_format is LammpsDumpReader:
+            # The atom count is the fourth header line; a probe reader would
+            # scan the whole file for offsets first.
+            with open(paths[0], "rb") as handle:
+                n_atoms = int([handle.readline() for _ in range(4)][3])
+        else:
+            probe = coordinate_reader(paths[0], format=segment_format, **universe_kwargs)
+            try:
+                n_atoms = int(probe.n_atoms)
+            finally:
+                probe.close()
+        universe = mda.Universe.empty(n_atoms)
+        universe.load_new(coordinates, format=reader_format, **universe_kwargs)
     else:
         if topology_format is None:
             topology_format = format_for_path(topology)
         universe = mda.Universe(
             str(topology),
-            *paths,
-            format=trajectory_format,
+            *coordinates,
+            format=reader_format,
             topology_format=topology_format,
             **universe_kwargs,
         )
@@ -1321,9 +1280,11 @@ class MPITrajReader:
 
     This object stores the plan — paths, formats, frame ids, per-rank slices,
     XDR offsets — plus, on rank 0 only, the live inspection Universe until the
-    first local iteration can reuse it. The Universe is consumed by
-    :meth:`iter_local`; it is never exposed as a caller-managed local-read
-    protocol or added to :class:`TrajPlan`.
+    first local iteration can reuse it. The first :meth:`iter_local` opens this
+    rank's Universe and the reader keeps it (:attr:`universe`), so a second
+    pass over the same plan opens nothing and rescans no offsets. It stays open
+    until :meth:`close` (or the end of a ``with`` block); a new :meth:`scan`
+    drops it.
 
     Universe-construction strategies
     --------------------------------
@@ -1430,6 +1391,29 @@ class MPITrajReader:
         self.plan: Optional[TrajPlan] = None
         self._root_inspection_universe: Optional[mda.Universe] = None
         self._opened_segment_numbers: Tuple[int, ...] = ()
+        self._local: Optional[Tuple[Optional[mda.Universe], List[int]]] = None
+
+    def __enter__(self) -> "MPITrajReader":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    @property
+    def universe(self) -> Optional[mda.Universe]:
+        """This rank's open Universe, ``None`` before the first :meth:`iter_local`."""
+        return None if self._local is None else self._local[0]
+
+    def close(self) -> None:
+        """Close this rank's Universe and forget it; the plan stays."""
+        self._release()
+
+    def _release(self, keep: Optional[mda.Universe] = None) -> None:
+        for universe in (self.universe, self._root_inspection_universe):
+            if universe is not None and universe is not keep:
+                universe.trajectory.close()
+        self._local = None
+        self._root_inspection_universe = None
 
     # ── rank/size ─────────────────────────────────────────────────────
 
@@ -1507,7 +1491,8 @@ class MPITrajReader:
         TrajPlan
             Also stored on ``self.plan``.
         """
-        self._root_inspection_universe = None
+        # A new plan closes the universes of the old one.
+        self._release(keep=inspection_universe)
         outcome: Optional[Tuple[Optional[TrajPlan], Optional[Exception]]] = None
         if self.rank == 0:
             universe = inspection_universe
@@ -1631,7 +1616,12 @@ class MPITrajReader:
         )
 
     def _open_local(self) -> Tuple[Optional[mda.Universe], List[int]]:
-        """Open this rank's source and keep reader-local seek ids private."""
+        """This rank's source and reader-local seek ids, opened once per plan."""
+        if self._local is None:
+            self._local = self._open_local_universe()
+        return self._local
+
+    def _open_local_universe(self) -> Tuple[Optional[mda.Universe], List[int]]:
         plan = self._require_plan()
         global_ids = self.local_frame_ids
         strategy = self.strategy
@@ -1716,8 +1706,9 @@ class MPITrajReader:
         self,
         **frame_kwargs: Any,
     ) -> Iterator[FrameRecord]:
-        """Open and iterate this rank's frames with global logical identity.
+        """Iterate this rank's frames with global logical identity.
 
+        The first call opens this rank's Universe; later calls reuse it.
         Local Universe indices are an implementation detail. Each raw record is
         checked against the exact seek id used to read it, then only its
         ``frame_id`` is replaced with the matching global id from the selected

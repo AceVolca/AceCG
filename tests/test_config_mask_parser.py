@@ -1632,7 +1632,7 @@ def test_parse_acg_file_accepts_finite_core_real_literals(tmp_path):
         ("training", "lr", "nan"),
         ("scheduler", "task_timeout", "inf"),
         ("aa_ref", "noise_sigma", "-inf"),
-        ("training", "convergence_tol", "1e309"),
+        ("training", "temperature", "1e309"),
     ],
 )
 def test_parse_acg_file_rejects_non_real_or_nonfinite_core_fields(

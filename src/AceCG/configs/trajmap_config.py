@@ -52,10 +52,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, MutableMapping, Optional, Tuple, Union
 
 from .parser import ACGConfigError, _parse_scalar_or_literal, parse_acg_text
-from .utils import parse_bool_token
+from .utils import config_bool, config_paths, optional_str, parse_frame_ids
 
 
 __all__ = [
@@ -155,11 +155,13 @@ class TrajMapAA:
     ----------
     topology
         AA topology path. Anything MDAnalysis reads — ``.gro``, ``.tpr``,
-        ``.pdb``, ``.data``. Only atom count, names, and masses are used, so it
-        may be omitted for an XTC/TRR trajectory: those carry their own atom
-        count, and a mapping whose site types all declare ``x-weight`` needs no
-        masses. Omitting it skips one topology parse *per rank*, which is worth
-        having when the topology is a 1.2-million-atom ``.gro``.
+        ``.pdb``, ``.data``. Its atom count, masses and bonds are used, and only
+        on rank 0. ``unwrap = molecule`` grows each molecule whole along the
+        bonds, so it needs a topology: its own bonds when it lists any (TPR,
+        PSF, LAMMPS data, PDB CONECT), else bonds guessed from its coordinates
+        (GRO, PDB). With ``unwrap = bead`` or ``none`` it may be omitted for an
+        XTC/TRR trajectory: those carry their own atom count, and a mapping
+        whose site types all declare ``x-weight`` needs no masses.
     topology_format
         Explicit MDAnalysis topology format; inferred from the suffix when
         omitted (``.data`` → ``DATA``).
@@ -203,9 +205,9 @@ class TrajMapMapping:
         ``0`` when the YAML's ``index``/``anchor`` values are 0-based (what
         ``cgyaml`` writes), ``1`` for 1-based files.
     mol_reference
-        Which atom of a repeat unit anchors ``unwrap="molecule"``: ``"first"``
-        (lowest mapped index), ``"anchor"`` (the unit origin), or an explicit
-        local atom offset.
+        Which atom of a repeat unit anchors ``unwrap="molecule"`` — the root the
+        molecule is grown from along its bonds: ``"first"`` (lowest mapped
+        index), ``"anchor"`` (the unit origin), or an explicit local atom offset.
     cg_topology
         Optional separate YAML holding just a ``cg-topology`` block, for when the
         CG bonded topology is decided after the mapping file was written. An
@@ -272,7 +274,10 @@ class TrajMapRun:
     write_gro
         Also write a ``.gro`` of the first mapped frame, for visual inspection.
     unwrap, wrap, triclinic, precision
-        Passed to :class:`~AceCG.compute.cgmap.CGMapper`.
+        Passed to :class:`~AceCG.compute.cgmap.CGMapper`. ``molecule`` makes
+        each molecule whole along its AA bonds (see ``[aa] topology``);
+        ``bead`` images each site about its own first atom; ``none`` trusts an
+        already-whole trajectory.
     merge_segments
         Concatenate the per-rank segment files into ``trajectory_name`` on rank 0
         once mapping finishes. When ``False`` the segments plus a manifest are
@@ -374,9 +379,9 @@ def _build_trajmap_config(
 def _build_aa(aa_raw: MutableMapping[str, Any]) -> TrajMapAA:
     _reject_unknown(aa_raw, _AA_KEYS, "[aa]")
 
-    topology = _pop_optional_str(aa_raw, "topology")
-    trajectory_files = _normalize_paths(
-        aa_raw.pop("trajectory_files", ()), "[aa] trajectory_files"
+    topology = optional_str(aa_raw.pop("topology", None))
+    trajectory_files = config_paths(
+        aa_raw.pop("trajectory_files", None), "[aa] trajectory_files"
     )
     if not trajectory_files:
         raise ACGConfigError("[aa] trajectory_files is required.")
@@ -393,15 +398,15 @@ def _build_aa(aa_raw: MutableMapping[str, Any]) -> TrajMapAA:
 
     return TrajMapAA(
         topology=topology,
-        topology_format=_pop_optional_str(aa_raw, "topology_format"),
+        topology_format=optional_str(aa_raw.pop("topology_format", None)),
         trajectory_files=trajectory_files,
-        trajectory_format=_pop_optional_str(aa_raw, "trajectory_format"),
+        trajectory_format=optional_str(aa_raw.pop("trajectory_format", None)),
         skip_frames=skip_frames,
         every=every,
         n_frames=n_frames,
-        frame_ids=_parse_frame_ids(aa_raw.pop("frame_ids", None)),
-        include_forces=_as_bool(aa_raw.pop("include_forces", False), "[aa] include_forces"),
-        include_velocities=_as_bool(
+        frame_ids=parse_frame_ids(aa_raw.pop("frame_ids", None), "[aa] frame_ids"),
+        include_forces=config_bool(aa_raw.pop("include_forces", False), "[aa] include_forces"),
+        include_velocities=config_bool(
             aa_raw.pop("include_velocities", False), "[aa] include_velocities"
         ),
     )
@@ -410,7 +415,7 @@ def _build_aa(aa_raw: MutableMapping[str, Any]) -> TrajMapAA:
 def _build_mapping(map_raw: MutableMapping[str, Any]) -> TrajMapMapping:
     _reject_unknown(map_raw, _MAPPING_KEYS, "[mapping]")
 
-    map_file = _pop_optional_str(map_raw, "map_file")
+    map_file = optional_str(map_raw.pop("map_file", None))
     if map_file is None:
         raise ACGConfigError("[mapping] map_file is required.")
 
@@ -420,7 +425,7 @@ def _build_mapping(map_raw: MutableMapping[str, Any]) -> TrajMapMapping:
 
     # ``cg_topology`` distinguishes "absent" (use whatever map_file holds) from
     # an explicit empty value (ignore the block entirely), so the raw presence of
-    # the key matters and `_pop_optional_str` alone is not enough.
+    # the key matters and `optional_str` alone is not enough.
     if "cg_topology" in map_raw:
         cg_topology = str(map_raw.pop("cg_topology") or "").strip()
     else:
@@ -432,10 +437,10 @@ def _build_mapping(map_raw: MutableMapping[str, Any]) -> TrajMapMapping:
         mol_reference=_parse_mol_reference(map_raw.pop("mol_reference", "first")),
         cg_topology=cg_topology,
         resname=_parse_resname(map_raw.pop("resname", "CG")),
-        strict_weights=_as_bool(
+        strict_weights=config_bool(
             map_raw.pop("strict_weights", True), "[mapping] strict_weights"
         ),
-        use_topology_masses=_as_bool(
+        use_topology_masses=config_bool(
             map_raw.pop("use_topology_masses", True), "[mapping] use_topology_masses"
         ),
     )
@@ -500,11 +505,13 @@ def _build_force_mapping(
         l2_regularization=regularization,
         constraints=constraints,
         constraint_algorithm=algorithm,
-        constraint_pairs_file=_pop_optional_str(force_raw, "constraint_pairs_file"),
+        constraint_pairs_file=optional_str(force_raw.pop("constraint_pairs_file", None)),
         constraint_threshold=threshold,
         fit_every=fit_every,
         fit_n_frames=fit_n_frames,
-        fit_frame_ids=_parse_frame_ids(force_raw.pop("fit_frame_ids", None)),
+        fit_frame_ids=parse_frame_ids(
+            force_raw.pop("fit_frame_ids", None), "[force_mapping] fit_frame_ids"
+        ),
         artifact_name=artifact_name,
         max_covariance_bytes=max_bytes,
     )
@@ -513,7 +520,7 @@ def _build_force_mapping(
 def _build_run(run_raw: MutableMapping[str, Any]) -> TrajMapRun:
     _reject_unknown(run_raw, _RUN_KEYS, "[trajmap]")
 
-    output_dir = _pop_optional_str(run_raw, "output_dir")
+    output_dir = optional_str(run_raw.pop("output_dir", None))
     if output_dir is None:
         raise ACGConfigError("[trajmap] output_dir is required.")
 
@@ -538,18 +545,18 @@ def _build_run(run_raw: MutableMapping[str, Any]) -> TrajMapRun:
         output_dir=output_dir,
         trajectory_name=str(run_raw.pop("trajectory_name", "cg.xtc")).strip(),
         topology_name=str(run_raw.pop("topology_name", "cg.data")).strip(),
-        write_gro=_as_bool(run_raw.pop("write_gro", True), "[trajmap] write_gro"),
+        write_gro=config_bool(run_raw.pop("write_gro", True), "[trajmap] write_gro"),
         unwrap=unwrap,
-        wrap=_as_bool(run_raw.pop("wrap", True), "[trajmap] wrap"),
+        wrap=config_bool(run_raw.pop("wrap", True), "[trajmap] wrap"),
         triclinic=triclinic,
         precision=_PRECISIONS[precision_raw],
-        merge_segments=_as_bool(
+        merge_segments=config_bool(
             run_raw.pop("merge_segments", True), "[trajmap] merge_segments"
         ),
-        keep_segments=_as_bool(
+        keep_segments=config_bool(
             run_raw.pop("keep_segments", False), "[trajmap] keep_segments"
         ),
-        overwrite=_as_bool(run_raw.pop("overwrite", False), "[trajmap] overwrite"),
+        overwrite=config_bool(run_raw.pop("overwrite", False), "[trajmap] overwrite"),
         report_name=str(run_raw.pop("report_name", "trajmap_report.json")).strip(),
     )
     run.trajectory_format  # validates the suffix now rather than after mapping
@@ -630,69 +637,6 @@ def _parse_resname(raw: Any) -> Union[str, Tuple[str, ...]]:
     if isinstance(parsed, (list, tuple)):
         return tuple(str(item).strip() for item in parsed)
     return text
-
-
-def _parse_frame_ids(raw: Any) -> Optional[Tuple[int, ...]]:
-    """Parse ``[aa] frame_ids``: ``None``/``all``, a list, or an inclusive ``lo-hi``."""
-    if raw is None:
-        return None
-    if isinstance(raw, (list, tuple)):
-        return tuple(int(x) for x in raw)
-    if isinstance(raw, int):
-        return (int(raw),)
-    text = str(raw).strip()
-    if not text or text.lower() == "all":
-        return None
-    if "-" in text and "," not in text and not text.startswith("["):
-        lo_text, hi_text = text.split("-", 1)
-        lo, hi = int(lo_text.strip()), int(hi_text.strip())
-        if hi < lo:
-            raise ACGConfigError(f"[aa] frame_ids range needs lo <= hi, got {text!r}.")
-        return tuple(range(lo, hi + 1))
-    parsed = _parse_scalar_or_literal(text)
-    if isinstance(parsed, (list, tuple)):
-        return tuple(int(x) for x in parsed)
-    if isinstance(parsed, int):
-        return (int(parsed),)
-    raise ACGConfigError(f"[aa] frame_ids is not an integer list: {text!r}.")
-
-
-def _normalize_paths(raw: Any, label: str) -> Tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return ()
-        parsed = _parse_scalar_or_literal(text)
-        if isinstance(parsed, (list, tuple)):
-            return tuple(str(item).strip() for item in parsed)
-        return (text,)
-    if isinstance(raw, Iterable):
-        return tuple(str(item).strip() for item in raw)
-    raise ACGConfigError(
-        f"{label} must be a path or a list of paths; got {type(raw).__name__}."
-    )
-
-
-def _pop_optional_str(mapping: MutableMapping[str, Any], key: str) -> Optional[str]:
-    raw = mapping.pop(key, None)
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return text or None
-
-
-def _as_bool(raw: Any, label: str) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    if isinstance(raw, str):
-        parsed = parse_bool_token(raw)
-        if parsed is not None:
-            return parsed
-    raise ACGConfigError(f"{label} must be a boolean; got {raw!r}.")
 
 
 def _reject_unknown(

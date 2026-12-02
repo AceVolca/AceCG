@@ -74,10 +74,7 @@ shape `(6,)` or `(..., 6)`. There are no separate public `energy_batch()` or
 
 `MPIComputeEngine` is the compute runtime object.
 
-An engine instance owns:
-
-- an MPI communicator, `comm`, which may be `None`
-- `serial_threshold`, below which frame counts are handled serially
+An engine instance owns an MPI communicator, `comm`, which may be `None`.
 
 Two stable public entry points:
 

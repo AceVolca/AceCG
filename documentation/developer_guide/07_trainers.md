@@ -18,6 +18,7 @@ The trainer layer sits above `compute/` and next to `solvers/`. It consumes work
 | `trainers/analytic/cdfm.py` | CDFM gradient consumer with EM guardrail handling |
 | `trainers/analytic/l_zero.py` | First-order L0 gate trainer for `GatedPotential` forcefields |
 | `trainers/analytic/multi.py` | Meta-trainer that combines multiple child trainers |
+| `trainers/analytic/ibi.py` | Iterative Boltzmann inversion on the force basis |
 
 `AceCG.trainers` currently re-exports analytic trainers only.
 
@@ -302,6 +303,21 @@ The two pools must match one-to-one by frame id. `init_force_pool` frame ids are
 During `CDFMWorkflow.__init__`, `_install_cdfm_mask()` calls `forcefield.build_mask(init_mask=init_mask)` according to `mask_cg_only`. When `True`, the current mask is ANDed with `~real_mask`, freezing all CG-only, non-VP terms. When `False`, the existing mask is preserved and CG-only channels may participate in CDFM gradient updates.
 
 The CG-only force baseline `f_theta_cg_only(R_init)` is evaluated by the `cdfm_zbx` preprocessing block in `run_post()` by temporarily swapping to `real_mask` and restoring the mask afterward. It is not affected by `mask_cg_only`.
+
+### `IBITrainerAnalytic`
+
+Consumes `{"target": {key: DistributionResult}, "sampled": {...}}` from
+`make_batch()`. For every target interaction it forms the correction
+`kBT ln(g_CG/g_target)` on the distribution grid (unsupported bins filled by
+interpolation, optional Savitzky-Golay smoothing and outer taper), turns it into
+the force correction `-d/dx`, and least-squares projects that onto the
+interaction's linear force basis (`fitters.fit_force_coefficients`). The
+gradient handed to the optimizer is minus that projection, so SGD with learning
+rate `lr` is exactly damped IBI. Each interaction needs one potential with
+linear parameters (B-spline force basis). `step()` reports the relative weighted RMS
+distribution error (dimensionless, so pair RDFs and bonded PDFs share one gate), the integrated absolute error, the realized RMS/maximum
+potential update on the target support (bonded gauge removed), and the
+support overlap.
 
 ### `MultiTrainerAnalytic`
 

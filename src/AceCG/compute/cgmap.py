@@ -25,9 +25,20 @@ somewhere in the middle of the box, so the atoms must be made whole *before*
 averaging. ``unwrap`` picks the reference each atom is imaged against:
 
 ``"molecule"`` (default)
-    One reference atom per molecule (``spec.mol_ref_pos``), so a whole lipid,
-    protein, or repeat unit stays intact. Costs one imaging pass over the
-    ``n_required_atoms`` compact buffer.
+    Each molecule is made whole along its AA bonds, so a lipid, a protein, or
+    a repeat unit stays intact however long it is. Every atom is first imaged
+    against the molecule's reference atom (``spec.mol_ref_pos``); that alone is
+    exact while the molecule fits within half a box of the reference, and the
+    result is then bit-for-bit what it always was. Every bond of the
+    molecule's spanning tree (:meth:`~AceCG.topology.cgmap.CGMapSpec.with_aa_bonds`)
+    is then checked: a bond still longer than half a box is split, and the
+    lattice vector that closes it is applied to the child atom's whole
+    subtree. The subtree is one depth-first ``[enter, exit)`` interval, so all
+    corrections of a frame are one difference array and one cumulative sum;
+    a frame with no split bond pays only the check, one gather and three
+    elementwise passes over the compact buffer. Needs the spec's bond tree; correct whenever every tree edge (a
+    bond, or the path joining two mapped atoms through unmapped ones, e.g.
+    C-alpha to C-alpha) is shorter than half the smallest box width.
 ``"bead"``
     One reference atom per site — the site's own ``index[0]``, matching what
     OpenMSCG pivots on. Imaging happens in ``nnz`` space, so an atom shared by
@@ -41,7 +52,9 @@ averaging. ``unwrap`` picks the reference each atom is imaged against:
     box length; see :func:`~AceCG.io.coordinates.minimum_image_displacements`.
 
 Both ``"molecule"`` and ``"bead"`` use a true minimum image
-(``d -= L·rint(d/L)``) and support triclinic cells.
+(``d -= L·rint(d/L)``) and support triclinic cells; the bond check of
+``"molecule"`` works in fractional coordinates, where a bond shorter than half
+the smallest box width has every component inside ``(-1/2, 1/2)``.
 
 Forces and velocities are frame-invariant, so they are never imaged.
 """
@@ -49,7 +62,7 @@ Forces and velocities are frame-invariant, so they are never imaged.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional
 
 import numpy as np
 
@@ -172,9 +185,16 @@ class CGMapper:
         self._entries = np.empty((nnz, 3), dtype=self.dtype)
         self._image_scratch: Optional[np.ndarray] = None
 
-        # Per-atom molecule reference, only for unwrap="molecule".
+        # Per-atom molecule reference and bond tree, only for unwrap="molecule".
         self._atom_ref: Optional[np.ndarray] = None
         if unwrap == "molecule":
+            if not spec.has_molecule_tree:
+                raise ValueError(
+                    "unwrap='molecule' grows each molecule whole along its AA bonds, "
+                    "and this spec has none: attach them with spec.with_aa_bonds(bonds) "
+                    "(acg-trajmap reads them from [aa] topology), or use unwrap='bead' "
+                    "or unwrap='none'."
+                )
             counts = np.diff(spec.mol_indptr)
             refs = np.repeat(spec.mol_ref_pos.astype(np.intp, copy=False), counts)
             if spec.molecules_contiguous:
@@ -183,6 +203,13 @@ class CGMapper:
                 atom_ref = np.empty(n_required, dtype=np.intp)
                 atom_ref[spec.mol_atom_pos.astype(np.intp, copy=False)] = refs
                 self._atom_ref = atom_ref
+            self._tree_parent = spec.mol_tree_parent.astype(np.intp, copy=False)
+            self._tree_enter = spec.mol_tree_enter.astype(np.intp, copy=False)
+            self._tree_exit = spec.mol_tree_exit.astype(np.intp, copy=False)
+            self._tree_preorder = np.empty(n_required, dtype=np.intp)
+            self._tree_preorder[self._tree_enter] = np.arange(n_required, dtype=np.intp)
+            self._bonds = np.empty((n_required, 3), dtype=self.dtype)
+            self._bond_split = np.empty((n_required, 3), dtype=bool)
         # Per-entry site reference, for unwrap="bead"/"deprecated".
         self._entry_ref: Optional[np.ndarray] = None
         if unwrap in ("bead", "deprecated"):
@@ -207,6 +234,8 @@ class CGMapper:
         total = self._compact.nbytes + self._entries.nbytes
         if self._image_scratch is not None:
             total += self._image_scratch.nbytes
+        if self.unwrap == "molecule":
+            total += self._bonds.nbytes + self._bond_split.nbytes
         return int(total)
 
     # ── the kernel ────────────────────────────────────────────────
@@ -276,6 +305,7 @@ class CGMapper:
         self._compact_from(positions, compact)
         if active_box is not None and self.unwrap == "molecule":
             self._image_against(self._compact, self._atom_ref, active_box)
+            self._close_split_bonds(self._compact, active_box)
         self._gather(self._compact, self._csr_cols, self._entries)
         if active_box is not None and self.unwrap in ("bead", "deprecated"):
             # Image in nnz space: the reference is the site's own index[0], so an
@@ -397,11 +427,51 @@ class CGMapper:
         reference: np.ndarray,
         box: np.ndarray,
     ) -> None:
-        """Make ``compact`` whole in place, each atom imaged against its reference."""
+        """Image ``compact`` in place, each atom against its reference atom."""
         refs = np.take(compact, reference, axis=0)
         compact -= refs
         self._reduce_images(compact, box)
         compact += refs
+
+    def _close_split_bonds(self, compact: np.ndarray, box: np.ndarray) -> None:
+        """Shift every subtree hanging from a bond still split across the cell.
+
+        After imaging against the molecule reference, a bond child→parent is
+        split exactly when some fractional component of ``x_child - x_parent``
+        lies outside ``[-1/2, 1/2]``; ``rint`` of it is the lattice vector the
+        child's subtree must move by. Corrections nest down the tree, so atom
+        ``w`` moves by the sum over split bonds above it: a difference array
+        over the depth-first intervals, summed once.
+        """
+        bonds = self._bonds
+        np.take(compact, self._tree_parent, axis=0, out=bonds)
+        np.subtract(compact, bonds, out=bonds)
+        kind, lengths, matrix = classify_box(box)
+        if kind == "ortho":
+            # |d| > L/2 is the same test as |d/L| > 1/2, one pass cheaper.
+            edges = lengths.astype(bonds.dtype, copy=False)
+            np.abs(bonds, out=bonds)
+            np.greater(bonds, 0.5 * edges, out=self._bond_split)
+        else:
+            inverse = np.linalg.inv(matrix).astype(bonds.dtype, copy=False)
+            np.greater(np.abs(bonds @ inverse), 0.5, out=self._bond_split)
+        if not self._bond_split.any():
+            return
+        children = np.flatnonzero(self._bond_split.any(axis=1))
+        lattice = compact[children] - compact[self._tree_parent[children]]
+        if kind == "ortho":
+            lattice = np.rint(lattice / edges) * edges
+        else:
+            lattice = np.rint(lattice @ inverse) @ matrix.astype(bonds.dtype, copy=False)
+        enter = self._tree_enter[children]
+        leave = self._tree_exit[children]
+        low = int(enter.min())
+        high = int(leave.max())
+        shift = np.zeros((high - low + 1, 3), dtype=compact.dtype)
+        np.add.at(shift, enter - low, lattice)
+        np.subtract.at(shift, leave - low, lattice)
+        np.cumsum(shift, axis=0, out=shift)
+        compact[self._tree_preorder[low:high]] -= shift[:-1]
 
     def _reduce_images(self, displacements: np.ndarray, box: np.ndarray) -> None:
         """Apply the configured minimum-image reduction in place."""
@@ -446,7 +516,3 @@ class CGMapper:
     def site_type_ids(self) -> np.ndarray:
         """1-based CG site type ids, ``(n_sites,)``."""
         return self.spec.site_type_ids
-
-    def mapped_shape(self) -> Tuple[int, int]:
-        """``(n_sites, 3)``, the shape of every array this mapper returns."""
-        return (self.spec.n_sites, 3)

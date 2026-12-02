@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import numpy as np
 
@@ -207,11 +207,6 @@ class CDREMTrainerAnalytic(BaseTrainer):
         ),
         "meta": "dict; diagnostics (step_index, grad_norm, update_norm, n_x, ...)",
     }
-
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with `batch` and `return` schema for introspection."""
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
 
     @staticmethod
     def make_batch(

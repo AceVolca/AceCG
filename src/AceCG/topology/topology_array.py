@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Optional, TypedDict, List
+from typing import Iterable, Mapping, Optional, List
 
 from dataclasses import dataclass
 import numpy as np
@@ -12,23 +12,26 @@ from .types import InteractionKey
 
 
 def _encode_pairs(pairs: np.ndarray, n_atoms: int) -> np.ndarray:
-    """Encode unordered atom-index pairs into stable integer ids."""
+    """Encode unordered atom-index pairs as ``i * n_atoms + j`` (``i < j``).
+
+    The ids are int64: ``n_atoms**2`` overflows int32 from 46,341 sites on.
+    """
     if pairs.size == 0:
-        return np.empty(0, dtype=np.int32)
-    ordered = np.sort(np.asarray(pairs, dtype=np.int32), axis=1)
-    return ordered[:, 0] * np.int32(n_atoms) + ordered[:, 1]
+        return np.empty(0, dtype=np.int64)
+    ordered = np.sort(np.asarray(pairs, dtype=np.int64), axis=1)
+    return ordered[:, 0] * np.int64(n_atoms) + ordered[:, 1]
 
 
 def _group_exclusion_ids(labels: np.ndarray, n_atoms: int) -> tuple[np.ndarray, bool]:
     """Return encoded same-label exclusion ids and an all-excluded sentinel."""
     if labels.size == 0:
-        return np.empty(0, dtype=np.int32), False
+        return np.empty(0, dtype=np.int64), False
     order = np.argsort(labels, kind="stable")
     labels_sorted = labels[order]
     split_points = np.flatnonzero(np.diff(labels_sorted)) + 1
     groups = np.split(order.astype(np.int32, copy=False), split_points)
     if len(groups) == 1 and groups[0].size == n_atoms:
-        return np.empty(0, dtype=np.int32), True
+        return np.empty(0, dtype=np.int64), True
     parts: list[np.ndarray] = []
     for group in groups:
         group = np.asarray(group, dtype=np.int32)
@@ -37,7 +40,7 @@ def _group_exclusion_ids(labels: np.ndarray, n_atoms: int) -> tuple[np.ndarray, 
         row, col = np.triu_indices(group.size, k=1)
         parts.append(_encode_pairs(np.column_stack((group[row], group[col])), n_atoms))
     if not parts:
-        return np.empty(0, dtype=np.int32), False
+        return np.empty(0, dtype=np.int64), False
     return np.unique(np.concatenate(parts)), False
 
 
@@ -428,10 +431,10 @@ def collect_topology_arrays(
     bonded_ids = (
         np.unique(np.concatenate(bonded_parts))
         if bonded_parts
-        else np.empty(0, dtype=np.int32)
+        else np.empty(0, dtype=np.int64)
     )
     excluded_nb_all = False
-    nonbonded_ids = np.empty(0, dtype=np.int32)
+    nonbonded_ids = np.empty(0, dtype=np.int64)
     if exclude_option == "resid":
         atom_resids = out["resids"][out["atom_resindex"]]
         nonbonded_ids, excluded_nb_all = _group_exclusion_ids(atom_resids, out["n_atoms"])
@@ -439,7 +442,7 @@ def collect_topology_arrays(
         nonbonded_ids, excluded_nb_all = _group_exclusion_ids(out["molnums"], out["n_atoms"])
 
     if excluded_nb_all:
-        out["excluded_nb"] = np.empty(0, dtype=np.int32)
+        out["excluded_nb"] = np.empty(0, dtype=np.int64)
     elif bonded_ids.size and nonbonded_ids.size:
         out["excluded_nb"] = np.unique(np.concatenate((bonded_ids, nonbonded_ids)))
     elif bonded_ids.size:

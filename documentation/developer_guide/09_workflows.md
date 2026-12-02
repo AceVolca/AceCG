@@ -1,6 +1,6 @@
 # 09 Workflow Module Developer Reference
 
-*Updated: 2026-08-11.*
+*Updated: 2026-12-02.*
 
 > This chapter covers training / orchestration workflows only. VP grower is
 > documented separately in [10_vp_grower.md](10_vp_grower.md); TrajMap and
@@ -22,6 +22,7 @@ The workflow layer sits above scheduler, trainer, and solver. It connects config
 | `workflows/cdfm.py` | `CDFMWorkflow` |
 | `workflows/fm.py` | `FMWorkflow` |
 | `workflows/dsm.py` | `DSMWorkflow` |
+| `workflows/ibi.py` | `IBWorkflow` (one-shot inverse Boltzmann) and `IBIWorkflow` |
 | `workflows/__init__.py` | Public workflow class exports |
 | `workflows/boundary_prior.py` | One-shot endpoint-prior forcefield post-processing CLI |
 
@@ -87,6 +88,13 @@ Important shared helpers:
 | `_build_optimizer()` | Selects optimizer from `training.optimizer` / `training.trainer` |
 | `_build_resource_pool()` | Discovers MPI backend and CPU resources from environment and scheduler config |
 | `_build_forcefield_mask()` | Compiles `[system] forcefield_mask` into runtime `param_mask` |
+| `_build_forcefield()` | Build the runtime `Forcefield` from `system.forcefield_path` via `ReadLmpFF` |
+| `_derive_beta()` | `beta = 1/(k_B T)` from `training.temperature`, with `k_B` from `AceCG.units` |
+| `_aa_reference_spec()` | One post spec over the `[aa_ref]` trajectories, topology/aliases, and frame window |
+| `_run_post()` | Run one MPI post on `self.resource_pool` and load its output pickle |
+| `_snapshot_forcefield()` | Write a force-field pickle for MPI post |
+| `_write_workflow_checkpoint()` / `_load_workflow_checkpoint()` | Forcefield + optimizer state + workflow RNG, plus `_checkpoint_state()` |
+| `scalar_log` | Append-only `scalars.tsv` (`add_scalar(name, value, step)`) for per-epoch scalars |
 
 Important development rule: `BaseWorkflow.run()` remains abstract. Real training loops belong in concrete workflow classes.
 
@@ -96,7 +104,17 @@ the parsed raw sections by `parse_acg_file()` before its one canonical model
 build and validation. Duplicate keys keep the final CLI value. Overrides
 without a config path are rejected; the configless/no-override fallback and
 trusted programmatic `BaseWorkflow(config, **kwargs)` path remain separate.
-TrajMap and VP growth retain their explicit transformation config paths.
+
+Trajectory transformations and analyses keep their own config files and do
+not subclass `BaseWorkflow`: TrajMap, VP growth, ED/KMC mapping
+(`acg-mapopt`, [13_mapping.md](13_mapping.md)), and HeteroENM (`acg-henm`,
+[14_henm.md](14_henm.md)). They share one CLI runner,
+`_run_transformation_cli()`: `prog CONFIG [--no-mpi] [--section.field value]`.
+Each override replaces a field of the parsed config's section dataclass (for
+example `--run.unwrap bead` for TrajMap or `--fit.max_iterations 50` for
+HeteroENM). Without `--no-mpi`, the MPI world is used whenever it has more than
+one rank; the runner returns the result and communicator so each CLI reports
+on rank 0.
 
 For the core FM/DSM/REM/CDREM/CDFM parser, boolean fields use the shared token
 set `true/false`, `yes/no`, `on/off`, and `1/0`. Integer fields require actual
@@ -116,28 +134,31 @@ field-specific range and unit checks.
 
 ## `SamplingWorkflow`
 
-`SamplingWorkflow` is the shared base for REM, CDREM, and CDFM. It adds:
+`SamplingWorkflow` is the shared base for REM, CDREM, CDFM, and IBI. It adds:
 
-- `ReadLmpFF()` force-field loading
-- combination of VP mask and user `forcefield_mask`
+- the runtime forcefield with VP mask and user `forcefield_mask`
 - `TaskScheduler` and `BaseSampler` / `ConditionedSampler` construction
-- unified `beta = 1 / (k_B T)` derivation
-- AA reference-data strategy and workflow checkpoint I/O
+- `beta = 1 / (k_B T)`
+- sampled-trajectory post specs and xz tasks
+- the AA reference-data strategy, resume, and sampler/scheduler checkpoint state
+
+The LAMMPS input must `include` a settings file that sits beside it under the
+basename of `system.forcefield_path`. The sampler stages that include tree into
+each replica, and the workflow then overwrites it with the epoch's bundle.
 
 Key helpers:
 
 | Method | Purpose |
 |---|---|
-| `_build_forcefield()` | Build runtime `Forcefield` from LAMMPS settings |
 | `_build_scheduler()` | Build `TaskScheduler` |
 | `_build_sampler()` | Build free-sampling `BaseSampler` |
 | `_build_aa_data_strategy()` | Choose constant AA stats or per-epoch recomputation for REM paths |
 | `_run_aa_post()` | Run one REM-style post on the AA trajectory with the current forcefield |
 | `_aa_noise_runtime_spec()` | Build epoch-local noisy AA-reference specs for REM AA-side post |
-| `_snapshot_forcefield()` | Write a force-field pickle for MPI post |
-| `_snapshot_optimizer()` | Save Adam/AdamW/RMSprop internal state |
-| `_write_workflow_checkpoint()` | Save full resume state |
-| `_load_workflow_checkpoint()` | Restore from the latest completed epoch |
+| `_sampled_post_spec()` | Post spec over one replica's sampled CG trajectory (topology, aliases, VP names, format, perf trace) |
+| `_build_xz_task()` | Free-CG `TaskSpec` whose post step runs on the replica's allocation |
+| `_resume()` | Load `iter_{N-1}/ff/workflow_checkpoint.pkl` and rebuild the trainer |
+| `_write_final_forcefield()` | Write `final_ff/` (bundle + pickle) after the last update |
 | `_energy_mask_runtime_spec()` | Normalize `training.energy_mask` for REM/CDREM post specs |
 | `_apply_rem_statistics_options()` | Attach coordinate-mask and auxiliary-unmasked requests to REM-style steps |
 | `_apply_sampling_trajectory_format()` | Forward configured or script-inferred sampled-trajectory formats to post-processing specs |
@@ -237,6 +258,32 @@ CDFM has no free xz phase, but conditioned zbx sampled trajectories still use
 the same post-processing trajectory-format forwarding when a non-LAMMPS-dump
 format is configured or inferred.
 
+### `IBWorkflow` and `IBIWorkflow`
+
+The method is described in [15_ib_ibi.md](15_ib_ibi.md).
+Both parameterize the force-basis `Forcefield` read from
+`system.forcefield_path` (`system.table_fit = bspline`); its tables fix the
+LAMMPS grids. The target distributions are the AA reference statistics: one
+`step_mode="rdf"` post over `[aa_ref]` through `_aa_reference_spec()` /
+`_run_post()` (written to `aa_precompute/aa_distributions.pkl`), or the pickle
+named by `aa_ref.all_atom_data_path`. Only interactions with trainable
+parameters are histogrammed and updated.
+
+`IBWorkflow` (a `BaseWorkflow`; `acg-ib`) calls
+`fitters.fit_inverse_boltzmann()` once and writes the bundle under `ff/`.
+
+`IBIWorkflow` (a `SamplingWorkflow`; `acg-ibi`) follows REM:
+
+1. Export the current forcefield and stage one xz replica.
+2. The xz task's post step is the same `rdf` step, so the sampled distributions
+   are accumulated on the replica's allocation into `result.pkl`.
+3. `IBITrainerAnalytic.make_batch(target, sampled)` and `trainer.step(batch)`:
+   the log-ratio correction is projected onto each force basis and applied by
+   the optimizer (SGD with `training.lr` = damping by default).
+4. Convergence counts consecutive epochs under `ibi.weighted_rms_tolerance`
+   and `ibi.update_rms_tolerance`; the count and history live in the workflow
+   checkpoint through `_checkpoint_state()`.
+
 ### `BoundaryPriorWorkflow`
 
 `acg-boundary-prior` is a one-shot post-processing path. It reads an existing
@@ -298,7 +345,6 @@ dsm_step_XXXX/
   forcefield.pkl
   dsm_batch.pkl
   ff/
-    optimizer_snapshot.pkl
     workflow_checkpoint.pkl
 ```
 
@@ -317,13 +363,15 @@ To resume, set `training.start_epoch = N`; DSM restores
 Typical sampling workflow layout:
 
 ```text
+scalars.tsv               # step / name / value per epoch (REM/grad_norm, IBI/...)
 iter_0000/
   ff/
+    <settings> + tables   # the forcefield sampled this epoch
     forcefield_snapshot.pkl
-    optimizer_snapshot.pkl
-    workflow_checkpoint.pkl
-  xz/
+    workflow_checkpoint.pkl   # completed-epoch state (after the update)
+  xz/ or epoch/
   zbx/
+final_ff/                 # forcefield after the last update
 ```
 
 FM workflow layout:
@@ -341,7 +389,6 @@ dsm_step_0000/
   forcefield.pkl
   dsm_batch.pkl
   ff/
-    optimizer_snapshot.pkl
     workflow_checkpoint.pkl
 ```
 

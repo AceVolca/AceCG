@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..fitters import TABLE_FITTERS
+from ..fitters import DihedralBSplineTableFitter, create_table_fitter
 from ..potentials import POTENTIAL_REGISTRY
 from ..potentials.base import BasePotential, potential_style_labels
 from ..topology.forcefield import Forcefield
@@ -23,9 +23,31 @@ from .tables import (
     estimate_table_fp,
     find_equilibrium,
     integrate_force_to_potential,
-    parse_lammps_table,
 )
 _BOUND_SECTION_TOKENS = frozenset({"lb", "ub"})
+
+
+def _table_fit_overrides_for_style(
+    overrides: Optional[dict], style: str
+) -> Dict[str, Any]:
+    """Resolve common plus interaction-style-specific fitter options.
+
+    A flat mapping keeps the historical behavior. Nested ``pair``, ``bond``,
+    ``angle`` and ``dihedral`` mappings let one forcefield retain different
+    basis sizes for different scientific coordinates.
+    """
+    raw = dict(overrides or {})
+    style_keys = {"pair", "bond", "angle", "dihedral"}
+    common = {key: value for key, value in raw.items() if key not in style_keys}
+    selected = raw.get(str(style).strip().lower(), {})
+    if selected in (None, ""):
+        selected = {}
+    if not isinstance(selected, dict):
+        raise ValueError(
+            f"table_fit_overrides[{style!r}] must be a mapping when provided"
+        )
+    common.update(selected)
+    return common
 
 
 def _parse_bool_mask_tokens(tokens: Sequence[str]) -> Optional[np.ndarray]:
@@ -50,23 +72,23 @@ def _parse_pair_mask_spec(
         return None
     style = str(pair_style).strip().lower()
     potential_style: Optional[str] = None
-    payload = [str(token) for token in tokens[3:]]
+    coeff_tokens = [str(token) for token in tokens[3:]]
     if style == "hybrid":
         if len(tokens) < 4:
             return None
         style = str(tokens[3]).strip().lower()
         potential_style = style
-        payload = [str(token) for token in tokens[4:]]
-    elif payload and payload[0].strip().lower() == style:
+        coeff_tokens = [str(token) for token in tokens[4:]]
+    elif coeff_tokens and coeff_tokens[0].strip().lower() == style:
         potential_style = style
-        payload = payload[1:]
+        coeff_tokens = coeff_tokens[1:]
 
     if pair_typ_sel is not None:
         allowed = {str(token).strip().lower() for token in pair_typ_sel}
         if style not in allowed:
             return None
 
-    return InteractionKey.pair(tokens[1], tokens[2]), potential_style, payload
+    return InteractionKey.pair(tokens[1], tokens[2]), potential_style, coeff_tokens
 
 
 def _parse_bonded_mask_spec(
@@ -103,26 +125,26 @@ def _parse_bonded_mask_spec(
     return key, potential_style, [str(token) for token in tokens[3:]]
 
 
-def _looks_like_mask_payload(payload_tokens: Sequence[str]) -> bool:
-    payload = [str(token) for token in payload_tokens]
-    if not payload:
+def _looks_like_mask_tokens(coeff_tokens: Sequence[str]) -> bool:
+    tokens = [str(token) for token in coeff_tokens]
+    if not tokens:
         return True
-    if payload[0].strip().lower() in {"mask", "unmask"}:
+    if tokens[0].strip().lower() in {"mask", "unmask"}:
         return True
-    return _parse_bool_mask_tokens(payload) is not None
+    return _parse_bool_mask_tokens(tokens) is not None
 
 
-def _parse_bounds_payload(
-    payload_tokens: Sequence[str],
+def _parse_bounds_tokens(
+    coeff_tokens: Sequence[str],
 ) -> Optional[tuple[tuple[str, ...], tuple[str, ...]]]:
-    payload = [str(token) for token in payload_tokens]
-    if not payload:
+    tokens = [str(token) for token in coeff_tokens]
+    if not tokens:
         return None
 
     values: dict[str, list[str]] = {"lb": [], "ub": []}
     seen: set[str] = set()
     current: Optional[str] = None
-    for token in payload:
+    for token in tokens:
         lowered = token.strip().lower()
         if lowered in _BOUND_SECTION_TOKENS:
             if lowered in seen:
@@ -160,15 +182,15 @@ def _read_lmpffmask_spec(
         if parsed is None:
             continue
 
-        key, potential_style, payload = parsed
-        if not _looks_like_mask_payload(payload):
+        key, potential_style, coeff_tokens = parsed
+        if not _looks_like_mask_tokens(coeff_tokens):
             continue
         seen_key = (key, potential_style)
         if seen_key in seen:
             style_label = f" {potential_style}" if potential_style else ""
             raise ValueError(f"Duplicate mask entry for {key.label()}{style_label} in {file!r}.")
         seen.add(seen_key)
-        entries.append((key, potential_style, tuple(payload)))
+        entries.append((key, potential_style, tuple(coeff_tokens)))
 
     return tuple(entries)
 
@@ -194,16 +216,16 @@ def _read_lmpffbounds_spec(
         if parsed is None:
             continue
 
-        key, potential_style, payload = parsed
-        bounds_payload = _parse_bounds_payload(payload)
-        if bounds_payload is None:
+        key, potential_style, coeff_tokens = parsed
+        bounds_tokens = _parse_bounds_tokens(coeff_tokens)
+        if bounds_tokens is None:
             continue
         seen_key = (key, potential_style)
         if seen_key in seen:
             style_label = f" {potential_style}" if potential_style else ""
             raise ValueError(f"Duplicate bounds entry for {key.label()}{style_label} in {file!r}.")
         seen.add(seen_key)
-        lb_tokens, ub_tokens = bounds_payload
+        lb_tokens, ub_tokens = bounds_tokens
         entries.append((key, potential_style, lb_tokens, ub_tokens))
 
     return tuple(entries)
@@ -445,10 +467,12 @@ def ReadLmpFF(
                     table_file = tmp[param_offset]
                     if not os.path.isabs(table_file):
                         table_file = os.path.join(base_dir, table_file)
-                    fitter_overrides = dict(table_fit_overrides or {})
+                    fitter_overrides = _table_fit_overrides_for_style(
+                        table_fit_overrides, "pair"
+                    )
                     if table_fit == "bspline":
                         fitter_overrides["bonded"] = False
-                    fitter = TABLE_FITTERS.create(table_fit, **fitter_overrides)
+                    fitter = create_table_fitter(table_fit, **fitter_overrides)
                     pot = fitter.fit(
                         table_file,
                         typ1=pair.types[0],
@@ -499,7 +523,9 @@ def ReadLmpFF(
                     if len(tmp) > table_offset + 1
                     else Path(table_file).stem
                 )
-                fitter_overrides = dict(table_fit_overrides or {})
+                fitter_overrides = _table_fit_overrides_for_style(
+                    table_fit_overrides, kind
+                )
                 if kind == "dihedral":
                     if table_fit != "bspline":
                         raise ValueError(
@@ -517,10 +543,7 @@ def ReadLmpFF(
                         for name, value in fitter_overrides.items()
                         if name in allowed
                     }
-                    fitter = TABLE_FITTERS.create(
-                        "dihedral_bspline",
-                        **dihedral_overrides,
-                    )
+                    fitter = DihedralBSplineTableFitter(**dihedral_overrides)
                     pot = fitter.fit(
                         table_file,
                         typ1=key.types[0],
@@ -534,7 +557,7 @@ def ReadLmpFF(
                         # Bonded tables often rely on their outer padding as a
                         # restoring tail; do not flatten them at the table edge.
                         fitter_overrides["anchor_to_cutoff"] = False
-                    fitter = TABLE_FITTERS.create(table_fit, **fitter_overrides)
+                    fitter = create_table_fitter(table_fit, **fitter_overrides)
                     pot = fitter.fit(
                         table_file,
                         typ1=key.types[0],

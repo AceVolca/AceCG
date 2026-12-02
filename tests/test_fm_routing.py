@@ -25,6 +25,7 @@ from AceCG.potentials.harmonic import HarmonicPotential
 from AceCG.topology.forcefield import Forcefield
 from AceCG.topology.types import InteractionKey
 from AceCG.trainers.base import BaseTrainer
+from AceCG.units import K_B_KCAL_PER_MOL_K
 from AceCG.workflows.dsm import DSMWorkflow
 from AceCG.workflows.fm import FMWorkflow, _build_zero_potential
 
@@ -154,7 +155,6 @@ def _minimal_fm_config(
             lr=None,
             n_epochs=n_epochs,
             start_epoch=start_epoch,
-            convergence_tol=0.0,
             output_dir=str(tmp_path / "results"),
             seed=0,
             temperature=temperature,
@@ -298,7 +298,7 @@ def test_dsmworkflow_noise_runtime_spec_carries_beta_and_schedule(monkeypatch, t
     assert spec["sigma"] == pytest.approx(0.04)
     assert spec["seed"] == 20
     assert spec["subsample_seed"] == 22
-    assert spec["beta"] == pytest.approx(1.0 / (0.001987204 * 300.0))
+    assert spec["beta"] == pytest.approx(1.0 / (K_B_KCAL_PER_MOL_K * 300.0))
     assert spec["batch_size"] == 2
 
 
@@ -481,7 +481,7 @@ def test_fmworkflow_noise_runtime_spec_carries_beta_for_force_mix(monkeypatch, t
 
     assert spec is not None
     assert spec["force_mix_ratio"] == pytest.approx(0.25)
-    assert spec["beta"] == pytest.approx(1.0 / (0.001987204 * 300.0))
+    assert spec["beta"] == pytest.approx(1.0 / (K_B_KCAL_PER_MOL_K * 300.0))
 
 
 def test_fmworkflow_run_post_accumulation_forwards_noise_spec(monkeypatch, tmp_path):
@@ -506,7 +506,7 @@ def test_fmworkflow_run_post_accumulation_forwards_noise_spec(monkeypatch, tmp_p
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
 
-    monkeypatch.setattr("AceCG.workflows.fm.run_post", _fake_run_post)
+    monkeypatch.setattr("AceCG.workflows.base.run_post", _fake_run_post)
     noise = AARefNoiseConfig(
         enabled=True,
         samples_per_frame=2,
@@ -562,7 +562,7 @@ def test_fmworkflow_run_post_accumulation_forwards_perf_trace(monkeypatch, tmp_p
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
 
-    monkeypatch.setattr("AceCG.workflows.fm.run_post", _fake_run_post)
+    monkeypatch.setattr("AceCG.workflows.base.run_post", _fake_run_post)
     workflow = FMWorkflow(
         _minimal_fm_config(
             tmp_path,

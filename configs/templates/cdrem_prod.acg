@@ -10,7 +10,6 @@
 [system]
 topology_file = cd/system/topology.data
 forcefield_path = cd/system/combined.settings
-forcefield_format = lammps
 pair_style = hybrid/overlay table
 cutoff = 25.0
 exclude = 100
@@ -24,7 +23,6 @@ optimizer = adamw weight_decay=1e-5
 lr = 1.0e-3
 seed = 20260415
 n_epochs = 300
-convergence_tol = 0.0
 temperature = 300.0
 need_hessian = false
 output_dir = ../results/cdrem/dopc_prod

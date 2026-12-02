@@ -18,7 +18,6 @@
 [system]
 topology_file = ../results/vp_growth/test2_all15_every5_forces_48811873/vp_topology.data
 forcefield_path = ../results/vp_growth/test2_all15_every5_forces_48811873/combined.settings
-forcefield_format = lammps
 pair_style = hybrid/overlay table
 cutoff = 25.0
 exclude = 100
@@ -32,7 +31,6 @@ optimizer = adamw weight_decay=1e-5
 lr = 1.0e-2
 seed = 20260415
 n_epochs = 100
-convergence_tol = 0.0
 temperature = 300.0
 output_dir = ../results/cdfm/dopc_prod_vpgrower_test2_all15_every5_forces
 cdfm_mode = direct

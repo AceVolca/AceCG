@@ -19,7 +19,10 @@ Canonical public entry points:
 
 - ``compute_pairs_by_type()``: current engine path for pair interactions;
 - ``compute_neighbor_list()``: generic adjacency helper, not used by the
-  current compute core.
+  current compute core;
+- ``neighbor_pairs()``: the same ``FastNS`` self-search without topology,
+  sorted, also non-periodic, for coordinate-only consumers (HeteroENM
+  candidate edges).
 """
 
 from __future__ import annotations
@@ -33,6 +36,35 @@ from .topology_array import TopologyArrays, _encode_pairs
 from .types import InteractionKey
 
 VALID_EXCLUDE_OPTIONS = frozenset({"resid", "molid", "none"})
+
+def neighbor_pairs(
+    positions: np.ndarray, cutoff: float, box: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """All pairs ``i < j`` within ``cutoff``, shape ``(n_pairs, 2)``, sorted, int64.
+
+    One ``FastNS`` cell-list self-search in single precision. With ``box`` the
+    search is periodic; without it the coordinates are shifted, in double
+    precision, into a padded orthogonal pseudo-box searched without
+    periodicity, as MDAnalysis prescribes for non-periodic input, so a
+    structure far from the origin keeps its precision.
+    """
+    if box is None:
+        coordinates = np.asarray(positions, dtype=np.float64)
+        lower = coordinates.min(axis=0)
+        pseudo_box = np.zeros(6, dtype=np.float32)
+        # Padding of one cutoff on each side, and FastNS needs a box wider
+        # than twice the cutoff.
+        pseudo_box[:3] = (coordinates.max(axis=0) - lower) + 3.0 * float(cutoff)
+        pseudo_box[3:] = 90.0
+        shifted = (coordinates - lower + float(cutoff)).astype(np.float32)
+        search = FastNS(float(cutoff), shifted, box=pseudo_box, pbc=False)
+    else:
+        coordinates = np.asarray(positions, dtype=np.float32)
+        search = FastNS(float(cutoff), coordinates, box=np.asarray(box, dtype=np.float32))
+    pairs = np.asarray(search.self_search().get_pairs(), dtype=np.int64).reshape(-1, 2)
+    pairs.sort(axis=1)
+    return pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
+
 
 # ---------------------------------------------------------------------------
 # Exclusion helpers
@@ -94,8 +126,8 @@ def _bonded_exclusion_pairs(topology_arrays: TopologyArrays) -> np.ndarray:
     )
     return np.column_stack(
         (
-            encoded // np.int32(topology_arrays.n_atoms),
-            encoded % np.int32(topology_arrays.n_atoms),
+            encoded // topology_arrays.n_atoms,
+            encoded % topology_arrays.n_atoms,
         )
     ).astype(np.int32, copy=False)
 
@@ -221,6 +253,26 @@ def count_eligible_pairs_by_type(
 
 
 
+def _excluded_pairs(pair_indices: np.ndarray, n_atoms: int, excluded_ids: np.ndarray) -> np.ndarray:
+    """Whether each unordered pair's ``_encode_pairs`` id is in ``excluded_ids``.
+
+    An excluded pair ``(i, j)`` has ``|i - j|`` no larger than the widest
+    excluded pair, so only candidates within that index gap are looked up.
+    Bonded and same-group partners sit close in index order, which leaves a
+    small fraction of the neighbour pairs for ``np.isin``. ``min * n + max``
+    is the ``_encode_pairs`` id without sorting every row.
+    """
+    gap = np.abs(pair_indices[:, 0] - pair_indices[:, 1])
+    widest = int(np.max(excluded_ids % n_atoms - excluded_ids // n_atoms))
+    candidates = np.flatnonzero(gap <= widest)
+    first = pair_indices[candidates, 0].astype(np.int64)
+    second = pair_indices[candidates, 1].astype(np.int64)
+    ids = np.minimum(first, second) * np.int64(n_atoms) + np.maximum(first, second)
+    mask = np.zeros(pair_indices.shape[0], dtype=bool)
+    mask[candidates] = np.isin(ids, excluded_ids)
+    return mask
+
+
 def _build_exclusion_mask(
     topo: TopologyArrays,
     pair_indices: np.ndarray,
@@ -247,7 +299,7 @@ def _build_exclusion_mask(
             return np.ones(n, dtype=bool)
         if cached_ids.size == 0:
             return np.zeros(n, dtype=bool)
-        return np.isin(_encode_pairs(pair_indices, topo.n_atoms), cached_ids)
+        return _excluded_pairs(pair_indices, topo.n_atoms, cached_ids)
 
     # bonded exclusions — always applied
     parts = [
@@ -255,9 +307,9 @@ def _build_exclusion_mask(
         for arr in (topo.exclude_12, topo.exclude_13, topo.exclude_14)
         if arr.size > 0
     ]
-    excl_ids = np.unique(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int32)
+    excl_ids = np.unique(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)
     if excl_ids.size > 0:
-        mask = np.isin(_encode_pairs(pair_indices, topo.n_atoms), excl_ids)
+        mask = _excluded_pairs(pair_indices, topo.n_atoms, excl_ids)
     else:
         mask = np.zeros(n, dtype=bool)
 
@@ -400,7 +452,13 @@ def compute_pairs_by_type(
     if len(kept) == 0:
         return out
 
-    # Integer type-code routing (SIMD-friendly int32 comparisons)
+    # Integer type-code routing. One stable sort of the directed (ci, cj)
+    # code replaces one full boolean mask per key: O(P log P) — numpy's
+    # stable integer sort is radix, so effectively O(P) — instead of
+    # O(P * n_keys). The stable sort preserves the neighbor-search pair
+    # order inside every key, and unlike-type keys keep the historical
+    # forward-matches-then-swapped-reverse-matches layout, so the routing
+    # output is bitwise identical to the per-key masking it replaces.
     type_codes = topology_arrays.atom_type_codes
     name_to_code = topology_arrays.atom_type_name_to_code
     ci = type_codes[indices[kept[:, 0]]]
@@ -408,22 +466,37 @@ def compute_pairs_by_type(
     gi = indices[kept[:, 0]]
     gj = indices[kept[:, 1]]
 
+    code_base = int(type_codes.max()) + 1
+    directed = ci.astype(np.int64) * code_base + cj
+    order = np.argsort(directed, kind="stable")
+    sorted_codes = directed[order]
+    gi_sorted = gi[order]
+    gj_sorted = gj[order]
+
+    def _block(code: int) -> slice:
+        lower = int(np.searchsorted(sorted_codes, code, side="left"))
+        upper = int(np.searchsorted(sorted_codes, code, side="right"))
+        return slice(lower, upper)
+
     for key in pair_type_list:
         if key.style != "pair": continue
         c0 = name_to_code.get(str(key.types[0]))
         c1 = name_to_code.get(str(key.types[1]))
         if c0 is None or c1 is None: continue
+        if c0 >= code_base or c1 >= code_base:
+            # No atom carries such a code, so the key stays empty.
+            continue
         if c0 == c1:
-            mask = (ci == c0) & (cj == c1)
-            if np.any(mask):
-                out[key] = (gi[mask], gj[mask])
+            block = _block(c0 * code_base + c1)
+            if block.stop > block.start:
+                out[key] = (gi_sorted[block].copy(), gj_sorted[block].copy())
         else:
-            mf = (ci == c0) & (cj == c1)
-            mr = (ci == c1) & (cj == c0)
-            if np.any(mf) or np.any(mr):
+            forward = _block(c0 * code_base + c1)
+            reverse = _block(c1 * code_base + c0)
+            if forward.stop > forward.start or reverse.stop > reverse.start:
                 out[key] = (
-                    np.concatenate([gi[mf], gj[mr]]),
-                    np.concatenate([gj[mf], gi[mr]]),
+                    np.concatenate([gi_sorted[forward], gj_sorted[reverse]]),
+                    np.concatenate([gj_sorted[forward], gi_sorted[reverse]]),
                 )
 
     return out

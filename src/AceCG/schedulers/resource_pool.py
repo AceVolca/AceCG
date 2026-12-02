@@ -434,7 +434,7 @@ def _discover_hosts_scontrol() -> list[HostInventory]:
         )
         if result.returncode != 0:
             return []
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         return []
 
     text = result.stdout
@@ -572,7 +572,7 @@ def _discover_remote_cpus(hostname: str) -> tuple[int, ...] | None:
         )
         if result.returncode == 0:
             return tuple(json.loads(result.stdout.strip()))
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     # Fallback: nproc
     try:
@@ -583,7 +583,7 @@ def _discover_remote_cpus(hostname: str) -> tuple[int, ...] | None:
         )
         if result.returncode == 0:
             return tuple(range(int(result.stdout.strip())))
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     return None
 

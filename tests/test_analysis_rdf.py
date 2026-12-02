@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from AceCG.analysis.rdf import (
     accumulate_distribution_frame,
@@ -254,3 +255,86 @@ def test_bond_angle_and_dihedral_pdf_units_and_folding() -> None:
         np.sum(radian_results[dihedral_key].values * np.diff(radian_results[dihedral_key].edges)),
         1.0,
     )
+
+
+def _float32_edge_probes(edges: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Uniform samples plus every edge and its float32 neighbours, in float32.
+
+    Edges such as ``0.1 + k * 0.6`` are not float32-representable, so the
+    float32 neighbours straddle the float64 edge: exactly the values whose bin
+    would move if a histogram compared in float32 instead of float64.
+    """
+    edges32 = edges.astype(np.float32)
+    return np.concatenate(
+        [
+            rng.uniform(edges[0] - 1.0, edges[-1] + 1.0, 4000).astype(np.float32),
+            edges32,
+            np.nextafter(edges32, np.float32(-np.inf)),
+            np.nextafter(edges32, np.float32(np.inf)),
+            np.array([np.nan, np.inf, -np.inf], dtype=np.float32),
+        ]
+    )
+
+
+@pytest.mark.parametrize("dihedral_periodic", [True, False])
+def test_native_float32_histograms_equal_float64_copies_on_bin_edges(dihedral_periodic) -> None:
+    """Counts must equal ``np.histogram(float64 copy, bins=edges)`` bit for bit.
+
+    The frame geometry hands float32 values; the accumulator histograms them
+    without the per-key float64 copy. Values exactly on interior edges, on the
+    two range ends, one float32 ulp either side, and non-finite values must
+    all land where the float64 reference puts them.
+    """
+    topology, pair_key, bond_key, angle_key, dihedral_key = _distribution_topology_arrays()
+    state = init_distribution_state(
+        topology,
+        {pair_key: object(), bond_key: object(), angle_key: object(), dihedral_key: object()},
+        cutoff=12.1,
+        pair_r_min=0.1,
+        bond_r_min=0.3,
+        r_max=12.1,
+        nbins_pair=67,
+        nbins_bond=41,
+        nbins_angle=37,
+        nbins_dihedral=53,
+        dihedral_periodic=dihedral_periodic,
+    )
+    rng = np.random.default_rng(471)
+    geometry = SimpleNamespace(
+        pair_distances={pair_key: _float32_edge_probes(state["pair_edges"], rng)},
+        bond_distances={bond_key: _float32_edge_probes(state["bond_edges"], rng)},
+        angle_values={angle_key: _float32_edge_probes(state["angle_edges"], rng)},
+        dihedral_values={
+            dihedral_key: np.concatenate(
+                [
+                    _float32_edge_probes(state["dihedral_edges"], rng),
+                    -_float32_edge_probes(state["dihedral_edges"], rng),
+                ]
+            )
+        },
+        box=np.array([30.0, 30.0, 30.0, 90.0, 90.0, 90.0]),
+    )
+    accumulate_distribution_frame(state, geometry, frame_weight=1.0)
+
+    dihedrals = np.asarray(geometry.dihedral_values[dihedral_key], dtype=np.float64)
+    if not dihedral_periodic:
+        dihedrals = np.abs(dihedrals)
+    reference = {
+        "pair": (geometry.pair_distances[pair_key], state["pair_edges"], state["pair_hist_by_key"][pair_key]),
+        "bond": (geometry.bond_distances[bond_key], state["bond_edges"], state["bond_hist_by_key"][bond_key]),
+        "angle": (geometry.angle_values[angle_key], state["angle_edges"], state["angle_hist_by_key"][angle_key]),
+        "dihedral": (dihedrals, state["dihedral_edges"], state["dihedral_hist_by_key"][dihedral_key]),
+    }
+    for name, (values, edges, counts) in reference.items():
+        expected, _ = np.histogram(np.asarray(values, dtype=np.float64), bins=edges)
+        np.testing.assert_array_equal(counts, expected, err_msg=name)
+        # Range ends are inclusive on both sides, like the float64 reference.
+        assert counts[0] > 0 and counts[-1] > 0, name
+
+
+def test_invalid_modes_fail_at_init_not_per_frame() -> None:
+    topology, pair_key, bond_key, _, _ = _distribution_topology_arrays()
+    with pytest.raises(ValueError, match="mode must be 'rdf' or 'pdf'"):
+        init_distribution_state(topology, {pair_key: object()}, mode_by_key={pair_key: "gr"})
+    with pytest.raises(ValueError, match="Bond key .* only 'pdf' is supported"):
+        init_distribution_state(topology, {bond_key: object()}, default_bonded_mode="rdf")

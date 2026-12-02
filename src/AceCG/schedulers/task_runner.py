@@ -339,14 +339,9 @@ def parse_loop_time(log_path: Path) -> Optional[float]:
     """Extract the LAST ``Loop time`` value from a LAMMPS log file."""
     if not log_path.exists():
         return None
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        matches = re.findall(r"Loop time of\s+([\d.eE+\-]+)", text)
-        if matches:
-            return float(matches[-1])
-    except Exception:
-        pass
-    return None
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    matches = re.findall(r"Loop time of\s+([\d.eE+\-]+)", text)
+    return float(matches[-1]) if matches else None
 
 
 def write_timing(run_dir: Path, timing: Dict[str, Any]) -> None:

@@ -84,7 +84,6 @@ forcefield_path = ../results/vp_growth/test2_all15_every5_forces_48811873/combin
 # forcefield_bounds_path = ../path/to/bounds.settings
 
 # Optional metadata; current workflow code expects LAMMPS-style settings.
-forcefield_format = lammps
 
 # Required in practice whenever LAMMPS FF I/O is involved.
 # Common values in this repo:
@@ -146,7 +145,6 @@ n_epochs = 5
 start_epoch = 0
 
 # Non-negative float. Current examples often leave this at 0.0.
-convergence_tol = 0.0
 
 # Required for rem / cdrem / cdfm. Use EITHER temperature OR beta, not both.
 temperature = 300.0
@@ -335,7 +333,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # # Optional for source-table FM. If every FM spec is an authored dict-form
 # # B-spline spec, you may omit forcefield_path entirely.
 # # forcefield_path = rem/system/real.settings
-# # forcefield_format = lammps
 # # type_names = {1: "HG", 2: "MG", 3: "T1", 4: "T2"}
 #
 # [training]
@@ -356,7 +353,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # lr = 1.0
 # seed = 20260423
 # n_epochs = 1
-# convergence_tol = 0.0
 # output_dir = ../results/force-matching/tutorial_fm
 #
 # # Optional alternative path to a source real.settings file for table-fit FM.
@@ -411,7 +407,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # [system]
 # topology_file = rem/system/topology.data
 # forcefield_path = rem/system/real.settings
-# forcefield_format = lammps
 # pair_style = table
 # cutoff = 25.0
 # exclude = 100
@@ -425,7 +420,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # seed = 20260423
 # n_epochs = 300
 # start_epoch = 0
-# convergence_tol = 0.0
 # temperature = 300.0
 # need_hessian = false
 # output_dir = ../results/rem/tutorial_rem
@@ -467,7 +461,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # [system]
 # topology_file = cd/system/topology.data
 # forcefield_path = ../results/vp_growth/test2_all15_every5_forces_48811873/combined.settings
-# forcefield_format = lammps
 # pair_style = hybrid/overlay table
 # cutoff = 25.0
 # exclude = 100
@@ -481,7 +474,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # lr = 1.0e-3
 # seed = 20260423
 # n_epochs = 300
-# convergence_tol = 0.0
 # temperature = 300.0
 # need_hessian = false
 # output_dir = ../results/cdrem/tutorial_cdrem
@@ -535,7 +527,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # [system]
 # topology_file = ../results/vp_growth/test2_all15_every5_forces_48811873/vp_topology.data
 # forcefield_path = ../results/vp_growth/test2_all15_every5_forces_48811873/combined.settings
-# forcefield_format = lammps
 # pair_style = hybrid/overlay table
 # cutoff = 25.0
 # exclude = 100
@@ -549,7 +540,6 @@ ref_type_names = ../../data/reference/topo/cg6_aliases.json
 # lr = 1.0e-2
 # seed = 20260423
 # n_epochs = 100
-# convergence_tol = 0.0
 # temperature = 300.0
 # output_dir = ../results/cdfm/tutorial_cdfm
 # cdfm_mode = direct          # direct | reinforce

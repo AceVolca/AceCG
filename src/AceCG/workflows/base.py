@@ -10,9 +10,11 @@ defined once at the inheritance level that introduces the object.
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import glob
 import json
+import os
 import pickle
 import random
 import re
@@ -20,15 +22,15 @@ import shlex
 import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import MDAnalysis as mda
-import numpy as np
 
 from ..configs.models import ACGConfig
 from ..configs.parser import _parse_scalar_or_literal, parse_acg_file
 from ..configs.utils import parse_pair_style_options, resolve_config_path
-from ..io.forcefield import WriteLmpFF
+from ..io.forcefield import ReadLmpFF, WriteLmpFF
+from ..io.logger import ScalarLog, get_screen_logger
 from ..optimizers import (
     AdamMaskedOptimizer,
     AdamWMaskedOptimizer,
@@ -39,9 +41,11 @@ from ..optimizers import (
 )
 from ..samplers.base import BaseSampler, InitConfigRecord
 from ..schedulers.resource_pool import ResourcePool
+from ..schedulers.task_runner import run_post
 from ..schedulers.task_scheduler import TaskScheduler, TaskSpec
 from ..topology.forcefield import Forcefield
 from ..topology.topology_array import TopologyArrays, collect_topology_arrays
+from ..units import K_B_KCAL_PER_MOL_K
 
 
 def _apply_config_overrides(config: Any, overrides: dict[str, Any]) -> Any:
@@ -151,6 +155,62 @@ def _run_workflow_cli(
     return 0
 
 
+def _run_transformation_cli(
+    workflow_cls: type,
+    parse_config_file: Callable[[str], Any],
+    *,
+    prog: str,
+    description: str,
+    argv: Optional[Sequence[str]] = None,
+) -> tuple[Any, Optional[Any]]:
+    """Run one trajectory transformation or analysis from its CLI.
+
+    The shared entry for ``acg-trajmap``, ``acg-vpgrower``, ``acg-mapopt``,
+    and ``acg-henm``: ``prog CONFIG [--no-mpi] [--section.field value ...]``.
+    Overrides replace fields of the parsed config's section dataclasses (for
+    example ``--run.unwrap bead`` or ``--fit.max_iterations 50``). Unless
+    ``--no-mpi`` is given, the MPI world is used whenever it has more than one
+    rank. Returns the workflow result and the communicator (``None`` when
+    serial) so the caller can report on rank 0.
+    """
+    parser = _build_workflow_cli_parser(prog=prog, description=description)
+    parser.add_argument(
+        "--no-mpi",
+        action="store_true",
+        help="Run serially even inside an MPI launch.",
+    )
+    args, unknown = parser.parse_known_args(argv)
+    overrides = _parse_cli_overrides(unknown)
+    if not args.config:
+        parser.error(f"{prog} requires a config file.")
+    config = _apply_config_overrides(parse_config_file(args.config), overrides)
+    comm = None
+    if not args.no_mpi:
+        from mpi4py import MPI
+
+        launched = _launcher_task_count()
+        if launched > 1 and MPI.COMM_WORLD.Get_size() == 1:
+            raise RuntimeError(
+                f"{prog}: the launcher started {launched} tasks but each sees a "
+                "single-rank MPI world, so they would run as independent serial "
+                "copies; launch with `srun --mpi=pmi2` (or the MPI's own mpirun)."
+            )
+        if MPI.COMM_WORLD.Get_size() > 1:
+            comm = MPI.COMM_WORLD
+        else:
+            get_screen_logger(prog).warning("running in serial (single-rank MPI world)")
+    return workflow_cls(config, comm=comm).run(), comm
+
+
+def _launcher_task_count() -> int:
+    """Tasks the job launcher started for this step (1 outside a parallel launch)."""
+    for name in ("SLURM_STEP_NUM_TASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE"):
+        value = os.environ.get(name)
+        if value is not None:
+            return int(value)
+    return 1
+
+
 class BaseWorkflow(ABC):
     """Abstract base for all AceCG workflows.
 
@@ -173,6 +233,7 @@ class BaseWorkflow(ABC):
         self._validation_scheduler: Optional[TaskScheduler] = None
         self._validation_records: list[dict[str, Any]] = []
         self.output_dir = self._build_output_dir()
+        self.scalar_log = ScalarLog(self.output_dir / "scalars.tsv")
         self.topology = self._build_topology()
 
     # ── builders ────────────────────────────────────────────────
@@ -497,6 +558,146 @@ class BaseWorkflow(ABC):
             json.dumps(self._validation_result_payload(), indent=2, default=str)
             + "\n",
             encoding="utf-8",
+        )
+
+    def _derive_beta(self) -> float:
+        """Return beta = 1/(k_B T) in mol/kcal from ``training.temperature``."""
+        temperature = self.config.training.temperature
+        if temperature is None or temperature <= 0:
+            raise ValueError(
+                "training.temperature (or training.beta) must be positive for "
+                f"{self.config.training.method} workflows."
+            )
+        return 1.0 / (K_B_KCAL_PER_MOL_K * float(temperature))
+
+    def _apply_post_runtime_options(self, spec: dict[str, Any]) -> None:
+        """Forward the sampling perf-trace switches to one post spec."""
+        if self.config.sampling.perf_trace:
+            spec["perf_trace"] = True
+            interval = self.config.sampling.extras.get("heartbeat_interval", 25)
+            spec["heartbeat_interval"] = int(interval)
+        if bool(self.config.sampling.extras.get("perf_trace_all_ranks", False)):
+            spec["perf_trace_all_ranks"] = True
+
+    def _aa_reference_spec(
+        self,
+        *,
+        work_dir: Path,
+        forcefield_path: Path,
+        steps: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Post spec over the ``[aa_ref]`` trajectories and frame window."""
+        cfg = self.config
+        trajectories = [str(self._resolve_config_path(t)) for t in cfg.aa_ref.trajectory_files]
+        if not trajectories:
+            raise ValueError("aa_ref.trajectory_files is required to compute AA statistics.")
+        topology = self._resolve_config_path(cfg.aa_ref.ref_topo or cfg.system.topology_file)
+        spec: dict[str, Any] = {
+            "work_dir": str(work_dir),
+            "forcefield_path": str(forcefield_path),
+            "topology": str(topology),
+            "trajectory": trajectories,
+            "trajectory_format": cfg.aa_ref.trajectory_format,
+            "exclude_bonded": cfg.system.exclude_bonded,
+            "exclude_option": cfg.system.exclude_option,
+            "cutoff": cfg.system.cutoff,
+            "steps": steps,
+        }
+        if cfg.aa_ref.ref_resolved_aliases is not None:
+            spec["atom_type_name_aliases"] = cfg.aa_ref.ref_resolved_aliases
+        elif cfg.system.type_names is not None:
+            spec["atom_type_name_aliases"] = cfg.system.type_names
+        if cfg.aa_ref.ref_has_vp and cfg.vp is not None:
+            spec["vp_names"] = list(cfg.vp.vp_names)
+        if cfg.aa_ref.every != 1:
+            spec["every"] = cfg.aa_ref.every
+        if cfg.aa_ref.skip_frames > 0:
+            spec["frame_start"] = cfg.aa_ref.skip_frames
+        if cfg.aa_ref.n_frames > 0:
+            spec["frame_end"] = cfg.aa_ref.skip_frames + cfg.aa_ref.n_frames
+        self._apply_post_runtime_options(spec)
+        return spec
+
+    def _snapshot_forcefield(self, ff_dir: Path, forcefield: Optional[Forcefield] = None) -> Path:
+        """Pickle a deep copy of the forcefield for MPI engine consumption."""
+        snapshot_path = ff_dir / "forcefield_snapshot.pkl"
+        ff_dir.mkdir(parents=True, exist_ok=True)
+        with open(snapshot_path, "wb") as fh:
+            pickle.dump(
+                copy.deepcopy(self.forcefield if forcefield is None else forcefield), fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        return snapshot_path
+
+    def _trained_optimizer(self) -> BaseOptimizer:
+        """The optimizer carrying the live training state (the trainer's own copy)."""
+        return self.trainer.optimizer
+
+    def _write_workflow_checkpoint(self, ff_dir: Path) -> Path:
+        """Persist the completed-epoch forcefield, optimizer, and RNG states together."""
+        checkpoint_path = ff_dir / "workflow_checkpoint.pkl"
+        ff_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint: dict[str, Any] = {
+            "forcefield": copy.deepcopy(self.forcefield),
+            "optimizer_state": self._trained_optimizer().state_dict(),
+            "workflow_rng_state": self.workflow_rng.getstate(),
+            **self._checkpoint_state(),
+        }
+        with open(checkpoint_path, "wb") as fh:
+            pickle.dump(checkpoint, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        return checkpoint_path
+
+    def _load_workflow_checkpoint(self, ff_dir: Path) -> Path:
+        """Restore the state written by :meth:`_write_workflow_checkpoint`."""
+        checkpoint_path = ff_dir / "workflow_checkpoint.pkl"
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Workflow checkpoint {checkpoint_path} not found.")
+        with open(checkpoint_path, "rb") as fh:
+            checkpoint = pickle.load(fh)
+        self.forcefield = checkpoint["forcefield"]
+        self.optimizer = self._build_optimizer(self.forcefield)
+        self.optimizer.load_state_dict(checkpoint["optimizer_state"])
+        self.workflow_rng.setstate(checkpoint["workflow_rng_state"])
+        self._restore_checkpoint_state(checkpoint)
+        return checkpoint_path
+
+    def _checkpoint_state(self) -> dict[str, Any]:
+        """Workflow-specific resume state stored beside the forcefield and optimizer."""
+        return {}
+
+    def _restore_checkpoint_state(self, checkpoint: dict[str, Any]) -> None:
+        """Restore what :meth:`_checkpoint_state` stored."""
+
+    def _run_post(self, spec: dict[str, Any], output_file: Path) -> Any:
+        """Run one MPI post on ``self.resource_pool`` and load its pickle."""
+        run_post(
+            spec,
+            self.resource_pool,
+            run_dir=Path(spec["work_dir"]),
+            python_exe=self.config.scheduler.python_exe or None,
+        )
+        if not output_file.exists():
+            raise RuntimeError(f"Post-processing produced no output at {output_file}")
+        with open(output_file, "rb") as handle:
+            return pickle.load(handle)
+
+    def _build_forcefield(self) -> Forcefield:
+        """Load the runtime forcefield from ``system.forcefield_path`` via ``ReadLmpFF``."""
+        cfg = self.config.system
+        pair_style, sel_styles = parse_pair_style_options(cfg.pair_style)
+        ff_path = self._resolve_config_path(cfg.forcefield_path)
+        if ff_path is None:
+            raise ValueError(
+                f"system.forcefield_path is required for {self.config.training.method} workflows."
+            )
+        return ReadLmpFF(
+            str(ff_path),
+            pair_style,
+            pair_typ_sel=sel_styles,
+            cutoff=float(cfg.cutoff) if cfg.cutoff is not None else None,
+            table_fit=cfg.table_fit or "multigaussian",
+            table_fit_overrides=cfg.table_fit_overrides,
+            topology_arrays=self.topology,
         )
 
     def _apply_forcefield_specs(self, forcefield: Forcefield) -> None:

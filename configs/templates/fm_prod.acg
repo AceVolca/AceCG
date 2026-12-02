@@ -25,7 +25,6 @@ optimizer = newton
 lr = 1.0
 seed = 20260402
 n_epochs = 1
-convergence_tol = 0.0
 output_dir = ../results/force-matching/dopc_step1
 
 [training.fm_specs]

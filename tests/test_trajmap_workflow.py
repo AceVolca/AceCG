@@ -4,7 +4,8 @@ Everything here goes through the real config parser, the real workflow, and real
 MDAnalysis readers/writers, so it covers the parts unit tests cannot: frame
 selection, the writer contract, the CG topology file, segment merging, and the
 JSON report. The system is deliberately tiny (18 AA atoms, 6 CG sites) — this
-suite is about plumbing, not throughput.
+suite is about plumbing, not throughput. The AA topology is a PDB whose CONECT
+records carry the bonds ``unwrap = molecule`` grows molecules along.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ ATOMS_PER_MOL = 6
 N_ATOMS = N_MOL * ATOMS_PER_MOL
 N_FRAMES = 7
 BOX = np.array([25.0, 26.0, 27.0, 90.0, 90.0, 90.0])
+# C0 bonded to H1, H2 and C3; C3 to H4 and H5 — in every molecule.
+BONDS = np.array(
+    [[mol * ATOMS_PER_MOL + a, mol * ATOMS_PER_MOL + b]
+     for mol in range(N_MOL) for a, b in ((0, 1), (0, 2), (0, 3), (3, 4), (3, 5))]
+)
 
 
 # ─── synthetic inputs ─────────────────────────────────────────────────
@@ -80,7 +86,7 @@ def mapping_dict() -> dict:
 
 @pytest.fixture(scope="module")
 def aa_inputs(tmp_path_factory) -> dict:
-    """Write a GRO topology plus a TRR with positions, forces, and velocities."""
+    """Write a bonded PDB topology plus a TRR with positions, forces, velocities."""
     root = tmp_path_factory.mktemp("aa")
     universe = mda.Universe.empty(
         N_ATOMS,
@@ -95,10 +101,11 @@ def aa_inputs(tmp_path_factory) -> dict:
     universe.add_TopologyAttr("resname", ["LIP"] * N_MOL)
     universe.add_TopologyAttr("resid", list(range(1, N_MOL + 1)))
     universe.add_TopologyAttr("mass", [12.0, 1.0, 1.0, 12.0, 1.0, 1.0] * N_MOL)
+    universe.add_TopologyAttr("bonds", [tuple(pair) for pair in BONDS])
     universe.atoms.positions = aa_positions(0)
     universe.dimensions = BOX
-    gro_path = root / "aa.gro"
-    universe.atoms.write(str(gro_path))
+    topology_path = root / "aa.pdb"
+    universe.atoms.write(str(topology_path), bonds="all")
 
     trr_path = root / "aa.trr"
     ts = universe.trajectory.ts
@@ -115,7 +122,7 @@ def aa_inputs(tmp_path_factory) -> dict:
 
     map_path = root / "map.yaml"
     map_path.write_text(yaml.safe_dump(mapping_dict(), sort_keys=False))
-    return {"root": root, "gro": gro_path, "trr": trr_path, "map": map_path}
+    return {"root": root, "topology": topology_path, "trr": trr_path, "map": map_path}
 
 
 def write_config(
@@ -129,7 +136,7 @@ def write_config(
     """Compose a trajmap ``.acg`` with per-test extra keys."""
     text = f"""
 [aa]
-topology = {aa_inputs['gro']}
+topology = {aa_inputs['topology']}
 trajectory_files = {aa_inputs['trr']}
 trajectory_format = TRR
 {aa}
@@ -151,7 +158,7 @@ output_dir = out
 
 def reference_positions(*, unwrap="molecule", wrap=True) -> np.ndarray:
     """CG positions straight from the kernel, bypassing the workflow."""
-    spec = CGMapSpec.from_mapping(mapping_dict())
+    spec = CGMapSpec.from_mapping(mapping_dict()).with_aa_bonds(BONDS)
     mapper = CGMapper(spec, unwrap=unwrap, wrap=wrap, out_dtype=np.float32)
     return np.stack(
         [
@@ -237,7 +244,7 @@ artifact_name = fitted_force_map.npz
     result = TrajMapWorkflow(parse_trajmap_file(config)).run()
     assert result.force_map_path is not None and result.force_map_path.is_file()
 
-    source = mda.Universe(str(aa_inputs["gro"]), str(aa_inputs["trr"]), format="TRR")
+    source = mda.Universe(str(aa_inputs["topology"]), str(aa_inputs["trr"]), format="TRR")
     mapped = mda.Universe(
         str(result.topology_path), str(result.trajectory_path), format="TRR"
     )
@@ -744,7 +751,7 @@ def test_requesting_forces_from_a_force_free_trajectory_is_rejected(tmp_path, aa
     config.write_text(
         f"""
 [aa]
-topology = {aa_inputs['gro']}
+topology = {aa_inputs['topology']}
 trajectory_files = {xtc_path}
 trajectory_format = XTC
 include_forces = true
@@ -774,7 +781,7 @@ def test_a_mapping_that_outruns_the_topology_is_rejected(tmp_path, aa_inputs):
     config.write_text(
         f"""
 [aa]
-topology = {aa_inputs['gro']}
+topology = {aa_inputs['topology']}
 trajectory_files = {aa_inputs['trr']}
 trajectory_format = TRR
 
@@ -863,6 +870,7 @@ def test_the_aa_topology_can_be_omitted_for_an_xdr_trajectory(tmp_path, aa_input
     """A TRR carries its own atom count, and the mapping carries its weights.
 
     This is what keeps a 1.2-million-atom .gro from being parsed once per rank.
+    Without a topology there are no bonds, so molecules are imaged per bead.
     """
     config = tmp_path / "no_topology.acg"
     config.write_text(
@@ -877,17 +885,59 @@ map_file = {aa_inputs['map']}
 [trajmap]
 output_dir = out_notopo
 trajectory_name = cg.xtc
+unwrap = bead
 """
     )
     result = TrajMapWorkflow(parse_trajmap_file(config)).run()
     assert result.n_frames == N_FRAMES
 
-    want = reference_positions()
+    want = reference_positions(unwrap="bead")
     universe = mda.Universe(str(result.topology_path), str(result.trajectory_path), format="XTC")
     for frame, ts in enumerate(universe.trajectory):
         assert ts.positions == pytest.approx(want[frame], abs=1e-2)
     report = json.loads(result.report_path.read_text())
     assert report["mapping"]["masses_from_topology"] is False
+
+
+def test_molecule_unwrap_without_a_topology_is_refused(tmp_path, aa_inputs):
+    config = tmp_path / "no_bonds.acg"
+    config.write_text(
+        f"""
+[aa]
+trajectory_files = {aa_inputs['trr']}
+trajectory_format = TRR
+
+[mapping]
+map_file = {aa_inputs['map']}
+
+[trajmap]
+output_dir = out_no_bonds
+trajectory_name = cg.xtc
+"""
+    )
+    with pytest.raises(ValueError, match=r"unwrap = molecule .* needs \[aa\] topology"):
+        TrajMapWorkflow(parse_trajmap_file(config)).run()
+
+
+def test_a_topology_without_bonds_has_them_guessed_from_its_coordinates(tmp_path, aa_inputs):
+    """A GRO lists no bonds; a chemically sane frame-0 structure supplies them."""
+    universe = mda.Universe(str(aa_inputs["topology"]))
+    ethane = np.array(
+        [[0.0, 0.0, 0.0], [-0.36, 1.03, 0.0], [-0.36, -0.51, 0.89],
+         [1.53, 0.0, 0.0], [1.89, -1.03, 0.0], [1.89, 0.51, -0.89]]
+    )
+    universe.atoms.positions = np.concatenate(
+        [ethane + [2.0 + 8.0 * mol, 3.0, 4.0] for mol in range(N_MOL)]
+    ) % BOX[:3]
+    gro = tmp_path / "aa.gro"
+    universe.atoms.write(str(gro))
+    config = write_config(tmp_path, {**aa_inputs, "topology": gro}, trajmap="trajectory_name = cg.xtc")
+    result = TrajMapWorkflow(parse_trajmap_file(config)).run()
+
+    want = reference_positions()
+    got = mda.Universe(str(result.topology_path), str(result.trajectory_path), format="XTC")
+    for frame, ts in enumerate(got.trajectory):
+        assert ts.positions == pytest.approx(want[frame], abs=1e-2)
 
 
 def test_omitting_the_topology_still_needs_x_weight_in_the_mapping(tmp_path, aa_inputs):

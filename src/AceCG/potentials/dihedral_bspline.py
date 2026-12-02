@@ -215,7 +215,7 @@ class DihedralBSplinePotential(BasePotential):
         x = self.normalize_angles(phi).reshape(-1)
         if x.size == 0:
             return np.empty((0, self._n_raw), dtype=float)
-        if derivative == 0 and hasattr(BSpline, "design_matrix"):
+        if derivative == 0:
             extended = BSpline.design_matrix(
                 x,
                 self._raw_knots,

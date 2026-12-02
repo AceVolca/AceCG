@@ -10,7 +10,7 @@ parse_vp_growth_file    – VP Growth ``.acg`` → ``VPGrowthConfig`` model
 
 from __future__ import annotations
 
-from .models import ACGConfig
+from .models import ACGConfig, IBIConfig
 from .parser import (
     ACGConfigError,
     build_acg_config,
@@ -34,10 +34,30 @@ from .vp_growth_config import (
     parse_vp_growth_file,
     parse_vp_growth_text,
 )
+from .mapping_config import (
+    ContiguousMappingConstraints,
+    MappingInputConfig,
+    MappingObjectiveConfig,
+    MappingOutputConfig,
+    MappingSolverConfig,
+    MappingWorkflowConfig,
+    UnrestrictedMappingOptions,
+    parse_mapping_file,
+    parse_mapping_text,
+)
+from .henm_config import (
+    HeteroENMInputConfig,
+    HeteroENMOutputConfig,
+    HeteroENMSettings,
+    HeteroENMWorkflowConfig,
+    parse_henm_file,
+    parse_henm_text,
+)
 
 __all__ = [
     "ACGConfig",
     "ACGConfigError",
+    "IBIConfig",
     "TrajMapAA",
     "TrajMapConfig",
     "TrajMapForceMapping",
@@ -47,6 +67,17 @@ __all__ = [
     "VPGrowthAARef",
     "VPGrowthConfig",
     "VPGrowthRun",
+    "ContiguousMappingConstraints",
+    "MappingInputConfig",
+    "MappingObjectiveConfig",
+    "MappingOutputConfig",
+    "MappingSolverConfig",
+    "MappingWorkflowConfig",
+    "UnrestrictedMappingOptions",
+    "HeteroENMInputConfig",
+    "HeteroENMOutputConfig",
+    "HeteroENMSettings",
+    "HeteroENMWorkflowConfig",
     "build_acg_config",
     "parse_acg_file",
     "parse_acg_text",
@@ -55,4 +86,8 @@ __all__ = [
     "parse_vp_config",
     "parse_vp_growth_file",
     "parse_vp_growth_text",
+    "parse_mapping_file",
+    "parse_mapping_text",
+    "parse_henm_file",
+    "parse_henm_text",
 ]

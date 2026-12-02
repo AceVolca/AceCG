@@ -50,11 +50,21 @@ Site ordering is preserved bit-for-bit: group → repeat → site-within-unit.
 
 Molecule identity
 -----------------
-A *molecule* is one repeat unit of one top-level ``system`` group. This matches
-the CG ``resid`` assignment that :func:`AceCG.io.coordinates.build_CG_coords`
-already uses, and it is the unit that ``unwrap="molecule"`` keeps whole. Note
-this is an **all-atom-side** notion derived from ``anchor``/``repeat``/``offset``;
+A *molecule* is one repeat unit of one top-level ``system`` group. It sets the
+CG ``resid`` assignment, and it is the unit that ``unwrap="molecule"`` keeps
+whole. Note this is an **all-atom-side** notion derived from ``anchor``/``repeat``/``offset``;
 it does not depend on CG bonded topology being known.
+
+Keeping a molecule whole needs its AA bonds: imaging every atom against one
+reference atom is only right while the molecule fits in half a box.
+:meth:`CGMapSpec.with_aa_bonds` compiles, once, a spanning tree of each
+molecule's mapped atoms rooted at its reference atom (``mol_ref_pos``). Atoms
+the mapping skips — the backbone N and C between the C-alpha atoms of a
+C-alpha map — are contracted out, so two mapped atoms are tree neighbours when
+a bond path through unmapped atoms joins them. The tree is stored as each
+atom's parent plus its depth-first ``[enter, exit)`` interval, which is all
+:class:`~AceCG.compute.cgmap.CGMapper` needs to shift a whole subtree by a
+lattice vector with one difference array.
 
 Optional CG bonded topology
 ---------------------------
@@ -144,6 +154,7 @@ __all__ = [
     "CGMapSpec",
     "SiteArrays",
     "expand_mapping_sites",
+    "guess_bonds",
     "load_cgmap_spec",
     "load_mapping_yaml",
 ]
@@ -339,6 +350,12 @@ class CGMapSpec:
     mol_ref_pos : np.ndarray, shape (n_mol,), int32
         Compact position of each molecule's PBC reference atom, used by the
         ``molecule`` unwrap mode.
+    mol_tree_parent, mol_tree_enter, mol_tree_exit : np.ndarray or None
+        Each molecule's bond spanning tree over the compact buffer, from
+        :meth:`with_aa_bonds`: the compact position of every atom's parent (a
+        reference atom is its own parent) and the atom's depth-first subtree
+        interval ``[enter, exit)``. ``None`` until bonds are attached;
+        ``unwrap="molecule"`` requires them.
     type_names : tuple of str
         Site-type names in id order (``type_names[type_id - 1]``).
     type_xweight_sum : np.ndarray, shape (n_types,), float64
@@ -400,6 +417,10 @@ class CGMapSpec:
     group_unit_sites: np.ndarray
     group_site_offsets: np.ndarray
     group_mol_offsets: np.ndarray
+    # optional AA bond spanning tree of every molecule (see `with_aa_bonds`)
+    mol_tree_parent: Optional[np.ndarray] = None
+    mol_tree_enter: Optional[np.ndarray] = None
+    mol_tree_exit: Optional[np.ndarray] = None
     # optional CG bonded topology
     site_labels: Optional[Tuple[str, ...]] = None
     site_charges: Optional[np.ndarray] = None
@@ -462,6 +483,158 @@ class CGMapSpec:
     def has_force_operator(self) -> bool:
         """Whether a non-authored force operator is attached."""
         return self._force_operator is not None
+
+    @property
+    def has_molecule_tree(self) -> bool:
+        """``True`` once :meth:`with_aa_bonds` attached each molecule's bond tree."""
+        return self.mol_tree_parent is not None
+
+    def compact_molecule_ids(self) -> np.ndarray:
+        """Molecule id of every compact-buffer atom, shape ``(n_required,)``."""
+        ids = np.repeat(np.arange(self.n_mol, dtype=np.int64), np.diff(self.mol_indptr))
+        if self.mol_atom_pos is None:
+            return ids
+        out = np.empty(self.n_required_atoms, dtype=np.int64)
+        out[self.mol_atom_pos] = ids
+        return out
+
+    def with_aa_bonds(self, bonds: np.ndarray) -> "CGMapSpec":
+        """Return a copy carrying every molecule's bond spanning tree.
+
+        The tree is what ``unwrap="molecule"`` grows a molecule along: each
+        mapped atom is placed at the periodic image nearest its tree parent, so
+        a molecule of any length comes out whole as long as no single bond spans
+        half a box.
+
+        Two mapped atoms of one molecule are tree neighbours when they are
+        bonded, or when a bond path through atoms the mapping skips joins them
+        (backbone N and C between C-alpha atoms). Paths never pass through
+        another molecule's mapped atoms, so each tree stays inside its
+        molecule. Roots are the molecules' reference atoms (``mol_ref_pos``).
+
+        Parameters
+        ----------
+        bonds : np.ndarray, shape (n_bonds, 2)
+            AA bonds as absolute 0-based atom-index pairs, e.g.
+            ``universe.bonds.indices`` or :func:`guess_bonds`.
+
+        Returns
+        -------
+        CGMapSpec
+            A new spec; ``self`` is unchanged.
+
+        Raises
+        ------
+        ValueError
+            When a molecule's mapped atoms are not all joined to its reference
+            atom by bonds — two chains in one ``system`` group, a ligand mapped
+            with its protein, or bonds missing from the source. Such a molecule
+            cannot be made whole from its bonds; see the message for the
+            alternatives.
+        """
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import breadth_first_order, connected_components
+
+        pairs = np.asarray(bonds, dtype=np.int64).reshape(-1, 2)
+        n_req = self.n_required_atoms
+        n_abs = int(max(int(self.atom_indices[-1]), int(pairs.max(initial=-1))) + 1)
+        compact_of = np.full(n_abs, -1, dtype=np.int64)
+        compact_of[self.atom_indices] = np.arange(n_req, dtype=np.int64)
+        mol = self.compact_molecule_ids()
+        left = compact_of[pairs[:, 0]]
+        right = compact_of[pairs[:, 1]]
+
+        # Bonds between two mapped atoms of the same molecule.
+        both = (left >= 0) & (right >= 0)
+        both[both] = mol[left[both]] == mol[right[both]]
+        edges = [np.column_stack((left[both], right[both]))]
+
+        # Unmapped atoms: contract each bonded piece of them onto the mapped
+        # atoms it touches, one chain of tree-graph edges per (piece, molecule).
+        unmapped = (left < 0) & (right < 0)
+        ones = np.ones(int(np.count_nonzero(unmapped)), dtype=np.int8)
+        _, piece = connected_components(
+            coo_matrix((ones, (pairs[unmapped, 0], pairs[unmapped, 1])), shape=(n_abs, n_abs)),
+            directed=False,
+        )
+        mixed = (left >= 0) != (right >= 0)
+        mapped_end = np.where(left[mixed] >= 0, left[mixed], right[mixed])
+        free_end = np.where(left[mixed] >= 0, pairs[mixed, 1], pairs[mixed, 0])
+        touch = np.unique(
+            np.column_stack((piece[free_end], mol[mapped_end], mapped_end)), axis=0
+        ).reshape(-1, 3)
+        chained = (touch[1:, 0] == touch[:-1, 0]) & (touch[1:, 1] == touch[:-1, 1])
+        edges.append(np.column_stack((touch[:-1, 2][chained], touch[1:, 2][chained])))
+
+        # One virtual root joined to every reference atom turns the forest into
+        # one breadth-first search.
+        root = n_req
+        refs = self.mol_ref_pos.astype(np.int64)
+        edges.append(np.column_stack((np.full(refs.size, root, dtype=np.int64), refs)))
+        edge = np.concatenate(edges)
+        graph = coo_matrix(
+            (np.ones(edge.shape[0], dtype=np.int8), (edge[:, 0], edge[:, 1])),
+            shape=(n_req + 1, n_req + 1),
+        ).tocsr()
+        order, pred = breadth_first_order(graph, root, directed=False, return_predecessors=True)
+        if order.size != n_req + 1:
+            self._raise_disconnected(pred[:n_req] < 0)
+
+        # Breadth-first order lists a level only after the previous one, and a
+        # node's children contiguously, so level boundaries follow from child
+        # counts and preorder intervals from per-level segmented sums.
+        n_children = np.bincount(pred[order[1:]], minlength=n_req + 1)
+        levels: List[Tuple[int, int]] = []
+        start, stop = 0, 1
+        while stop < order.size:
+            following = stop + int(n_children[order[start:stop]].sum())
+            levels.append((stop, following))
+            start, stop = stop, following
+        size = np.ones(n_req + 1, dtype=np.int64)
+        for start, stop in reversed(levels):
+            nodes = order[start:stop]
+            np.add.at(size, pred[nodes], size[nodes])
+        enter = np.zeros(n_req + 1, dtype=np.int64)
+        for start, stop in levels:
+            nodes = order[start:stop]
+            parents = pred[nodes]
+            sizes = size[nodes]
+            before = np.cumsum(sizes) - sizes
+            first = np.concatenate(([True], parents[1:] != parents[:-1]))
+            before -= before[first][np.cumsum(first) - 1]
+            enter[nodes] = enter[parents] + 1 + before
+
+        parent = pred[:n_req].copy()
+        is_root = parent == root
+        parent[is_root] = np.flatnonzero(is_root)
+        enter = enter[:n_req] - 1  # drop the virtual root's own slot
+        return replace(
+            self,
+            mol_tree_parent=parent.astype(_COMPACT_DTYPE),
+            mol_tree_enter=enter.astype(_COMPACT_DTYPE),
+            mol_tree_exit=(enter + size[:n_req]).astype(_COMPACT_DTYPE),
+        )
+
+    def _raise_disconnected(self, unreached: np.ndarray) -> None:
+        """Name the molecules whose bonds do not join all their mapped atoms."""
+        mol = self.compact_molecule_ids()
+        broken = np.unique(mol[unreached])
+        first = int(broken[0])
+        group = int(np.searchsorted(self.group_mol_offsets, first, side="right") - 1)
+        stray = self.atom_indices[unreached & (mol == first)]
+        reference = int(self.atom_indices[self.mol_ref_pos[first]])
+        raise ValueError(
+            f"unwrap='molecule' makes each molecule whole along its AA bonds, but "
+            f"{broken.size} of {self.n_mol} molecule(s) are not joined by them. "
+            f"Molecule {first} (system group {group}, repeat "
+            f"{first - int(self.group_mol_offsets[group])}) has {stray.size} mapped "
+            f"atom(s), first AA index {int(stray[0])}, that no bond path links to "
+            f"its reference atom {reference}. Typical causes: two chains or a "
+            "chain and its ligand in one system group (give each bonded fragment "
+            "its own group), or bonds missing from the AA topology. Otherwise use "
+            "unwrap='bead' (each site imaged about its own first atom) or "
+            "unwrap='none' (an already-whole trajectory)."
+        )
 
     def with_force_operator(
         self,
@@ -539,8 +712,7 @@ class CGMapSpec:
             Parsed mapping YAML (see the module docstring). Not mutated.
         index_base : {0, 1}, default 0
             Index base of the YAML. OpenMSCG files are 0-based. ``1`` shifts both
-            anchors and site-type indices by -1, matching the long-standing
-            convention of :func:`AceCG.io.coordinates.bead_aa_indices`.
+            anchors and site-type indices by -1.
         masses : np.ndarray, optional
             Per-atom AA masses of the whole system, used only as the ``x-weight``
             fallback for site types that omit it (a mass-weighted centre of
@@ -2165,33 +2337,69 @@ def load_cgmap_spec(
     mol_reference: Union[str, int] = "first",
     cg_topology: Optional[Mapping[str, Any]] = None,
     strict_weights: bool = True,
-    comm: Optional[Any] = None,
-    root_error: Optional[Exception] = None,
 ) -> CGMapSpec:
     """Load a mapping YAML and compile it.
 
     Thin convenience wrapper over :func:`load_mapping_yaml` plus
     :meth:`CGMapSpec.from_mapping`; see the latter for the parameters.
     """
-    rank = 0 if comm is None else int(comm.Get_rank())
-    compiled = error = None
-    if rank == 0:
-        try:
-            if root_error is not None:
-                raise root_error
-            mapping = load_mapping_yaml(path)
-            if not isinstance(mapping, Mapping):
-                raise ValueError(f"{path} did not parse into a mapping (got {type(mapping).__name__}).")
-            compiled = CGMapSpec.from_mapping(
-                mapping, index_base=index_base, masses=masses, n_atoms=n_atoms,
-                mol_reference=mol_reference, cg_topology=cg_topology, strict_weights=strict_weights,
-            )
-        except Exception as exc:
-            error = exc
-    if comm is None:
-        if error is not None:
-            raise error
-        assert compiled is not None
-        return compiled
-    from ..io.trajectory import broadcast_root_outcome
-    return broadcast_root_outcome((compiled, error) if rank == 0 else None, comm=comm)
+    mapping = load_mapping_yaml(path)
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{path} did not parse into a mapping (got {type(mapping).__name__}).")
+    return CGMapSpec.from_mapping(
+        mapping, index_base=index_base, masses=masses, n_atoms=n_atoms,
+        mol_reference=mol_reference, cg_topology=cg_topology, strict_weights=strict_weights,
+    )
+
+
+def guess_bonds(
+    positions: np.ndarray,
+    elements: Sequence[str],
+    *,
+    box: Optional[np.ndarray] = None,
+    fudge_factor: float = 0.55,
+    lower_bound: float = 0.1,
+) -> np.ndarray:
+    """Bonds from geometry: the VMD rule MDAnalysis' ``guess_bonds`` uses.
+
+    Atoms ``i`` and ``j`` are bonded when
+    ``lower_bound < d_ij < fudge_factor * (r_i + r_j)`` with ``r`` the
+    MDAnalysis van der Waals radius of the element. Same rule and table as
+    :meth:`MDAnalysis.guesser.default_guesser.DefaultGuesser.guess_bonds`, but
+    the radius test is one vectorized comparison instead of a Python loop over
+    every candidate pair, so a solvated structure takes seconds.
+
+    Parameters
+    ----------
+    positions : np.ndarray, shape (n_atoms, 3)
+        Reference coordinates, Å. With *box* they need not be whole: distances
+        are minimum-image.
+    elements : sequence of str
+        Element symbol (or MDAnalysis type) per atom, case-insensitive.
+    box : np.ndarray, optional
+        ``[lx, ly, lz, alpha, beta, gamma]`` of the reference structure.
+
+    Returns
+    -------
+    np.ndarray, shape (n_bonds, 2), int64
+        Atom-index pairs into *positions*.
+    """
+    from MDAnalysis.guesser.tables import vdwradii
+    from MDAnalysis.lib.distances import self_capped_distance
+
+    names, kind = np.unique(np.char.upper(np.asarray(elements, dtype=str)), return_inverse=True)
+    unknown = [str(name) for name in names if str(name) not in vdwradii]
+    if unknown:
+        raise ValueError(
+            f"no van der Waals radius for element(s) {unknown}, so their bonds cannot "
+            "be guessed; give a topology that lists bonds (TPR, PSF, LAMMPS data)."
+        )
+    radius = np.asarray([vdwradii[str(name)] for name in names], dtype=np.float64)[kind.ravel()]
+    pairs, distance = self_capped_distance(
+        np.asarray(positions, dtype=np.float32),
+        max_cutoff=2.0 * fudge_factor * float(radius.max()),
+        min_cutoff=lower_bound,
+        box=None if box is None else np.asarray(box, dtype=np.float32),
+    )
+    bonded = distance < fudge_factor * (radius[pairs[:, 0]] + radius[pairs[:, 1]])
+    return np.asarray(pairs[bonded], dtype=np.int64)

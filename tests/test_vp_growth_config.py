@@ -379,3 +379,25 @@ def test_parse_vp_growth_text_roundtrip() -> None:
     assert cfg.run.output_dir == "pool"
     assert cfg.vp.vp_names == ("VP",)
     assert cfg.aa_ref.ref_topo_type_names == {1: "HG", 2: "MG", 3: "T1"}
+
+
+def test_blank_boolean_values_read_as_false() -> None:
+    text = textwrap.dedent("""\
+        [aa_ref]
+        ref_topo            = cg6.data
+        ref_topo_type_names = {"1": "HG", "2": "MG"}
+        include_forces      =
+
+        [vp]
+        output_dir = pool
+        overwrite  =
+
+        [vp_atoms]
+        VP = 72.0
+
+        [vp_bonds]
+        VP-MG = harmonic k=2.5 r0=1.5
+    """)
+    cfg = parse_vp_growth_text(text)
+    assert cfg.aa_ref.include_forces is False
+    assert cfg.run.overwrite is False

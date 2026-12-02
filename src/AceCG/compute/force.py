@@ -301,8 +301,10 @@ def force(
             _project_dihedral(mat_for_potential, fvec, frame_geometry, key, pot, sl)
         _add_timing(timing, f"force_project_{key.style}", time.monotonic() - t_project)
 
-    mat_obs = mat[:, rows, :] if mat is not None else None
-    fvec_obs = fvec[:, rows] if fvec is not None else None
+    # Without virtual sites every row is observed; skip the (S, 3N, P) gather.
+    all_rows = rows.size == n_rows
+    mat_obs = mat if mat is None or all_rows else mat[:, rows, :]
+    fvec_obs = fvec if fvec is None or all_rows else fvec[:, rows]
     if (
         active_param_mask is not None
         and mat_obs is not None

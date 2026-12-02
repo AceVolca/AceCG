@@ -10,7 +10,6 @@
 [system]
 topology_file = ../../data/dopc_ld_Pak2019/topo/cg6.data
 forcefield_path = ../../data/dopc_ld_Pak2019/ff_init/rem_init/system.settings
-forcefield_format = lammps
 pair_style = table
 cutoff = 25.0
 exclude = 100
@@ -23,7 +22,6 @@ optimizer = adamw weight_decay=1e-5
 lr = 1.0e-3
 seed = 20260413
 n_epochs = 300
-convergence_tol = 0.0
 temperature = 300.0
 need_hessian = false
 output_dir = ../results/rem/dopc_step2_noisy

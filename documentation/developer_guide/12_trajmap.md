@@ -22,6 +22,7 @@ no frame cache, no forcefield.
 | `io/trajmap.py` | `map_cg_trajectory()` — the concrete per-rank frame stream, staged writes, count-validated merge, and report-last completion record |
 | `topology/cgmap.py` | `CGMapSpec` — compiles an OpenMSCG-style `cgyaml` mapping document into flat NumPy arrays once, so mapping a frame is pure array arithmetic |
 | `topology/cgmap_builder.py` | Authors a mapping YAML from a bead table plus a real AA topology (the write side of `cgmap.py`); also parses GROMACS `.itp` topologies |
+| `workflows/cgyaml.py` | `acg-cgyaml`, OpenMSCG's `cgyaml` command line on `cgmap_builder`: writes the mapping YAML and the mapped CG frame |
 | `compute/cgmap.py` | `CGMapper` — the per-frame AA→CG kernel: preallocated-buffer NumPy operations, no Python-level loop over sites/molecules/atoms |
 | `compute/force_mapping.py` | Distributed sufficient-statistics accumulation and fitting for the optional linear force-mapping operator |
 | `io/force_operator.py` | Single-file persistence (read/write) for a fitted force operator |
@@ -64,7 +65,10 @@ site-within-unit.
 TrajMapWorkflow.run()
   -> parse TrajMapConfig
   -> rank 0 opens the AA topology alone, compiles the mapping YAML into a
-     CGMapSpec, validates it against the real atom count and masses
+     CGMapSpec, validates it against the real atom count and masses; for
+     unwrap = molecule it also compiles each molecule's bond spanning tree
+     from the topology's bonds (guessed from its coordinates when it lists
+     none)
   -> MPITrajReader scans the trajectory once on rank 0, broadcasts the plan
      (frame count, selected frame ids, per-segment counts, XDR offsets)
      alongside the spec — no rank repeats the offset scan
@@ -95,12 +99,19 @@ requirement.
 | `CGMapSpec` | Compiled mapping plan: flat NumPy arrays for site→atom indices, x-weight (position, row-normalized → COM if masses, COG if ones), f-weight (force, raw sum), and optional CG bonded topology |
 | `CGMapper` | Per-frame kernel: `X_I = Σ_i w^x_{Ii} x_i`, `F_I = Σ_i w^f_{Ii} f_i`, over preallocated buffers |
 | `MappedFrame` | One mapped `(n_sites, 3)` position/force frame |
-| A *molecule* | One repeat unit of one top-level `system` group — an AA-side notion from `anchor`/`repeat`/`offset`, independent of whether CG bonded topology is known; matches the CG `resid` assignment `io.coordinates.build_CG_coords` already uses |
+| A *molecule* | One repeat unit of one top-level `system` group — an AA-side notion from `anchor`/`repeat`/`offset`, independent of whether CG bonded topology is known; it sets the CG `resid` assignment |
 
 A site whose atoms straddle a periodic boundary must be made whole before
 averaging, or the weighted mean lands at a meaningless point in the middle of
 the box; `unwrap` selects the reference each atom is imaged against before
 `CGMapper` runs.
+`molecule` grows each molecule whole from its reference atom along its AA
+bonds (`CGMapSpec.with_aa_bonds`). It is exact whenever every tree edge (a
+bond, or the path joining two mapped atoms through unmapped ones) is shorter
+than half the smallest box width. It needs `[aa] topology`, and refuses a
+molecule its bonds do not join. `bead` images each site about its own first
+atom and is exact only while each site fits in half a box. `none` takes the
+coordinates as they are, for an already-whole trajectory.
 
 Optional CG bonded topology comes from either a `cg-topology:` block in the
 same mapping YAML (extra top-level keys OpenMSCG itself ignores, so the file

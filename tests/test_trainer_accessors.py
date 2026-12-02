@@ -78,5 +78,3 @@ def test_fm_and_cdfm_trainers_expose_current_offset_accessor() -> None:
     expected = _offset_tuples(forcefield.interaction_offsets())
     assert _offset_tuples(fm_trainer.get_offsets()) == expected
     assert _offset_tuples(cdfm_trainer.get_offsets()) == expected
-    assert set(FMTrainerAnalytic.schema()) == {"batch", "return"}
-    assert set(CDFMTrainerAnalytic.schema()) == {"batch", "return"}

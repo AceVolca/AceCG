@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
+import subprocess
+import sys
 from typing import List, Tuple
+
+import pytest
 
 
 # Root of the source tree
@@ -28,6 +33,8 @@ KNOWN_EXCEPTIONS: set[Tuple[str, str]] = {
     ("io/trajmap.py", "AceCG.compute.cgmap"),
     # P07's force-map operation reuses the shared frame record and PBC math.
     ("compute/force_mapping.py", "AceCG.io.trajectory"),
+    # The HeteroENM reference pass raises a rank's read error on every rank.
+    ("compute/henm.py", "AceCG.io.trajectory"),
     ("compute/force_mapping.py", "AceCG.io.coordinates"),
 }
 
@@ -151,3 +158,46 @@ def test_vp_growth_has_one_io_terminal_and_no_compute_compatibility_module():
         for module in imported
         for prefix in ("AceCG.compute", "AceCG.workflows")
     )
+
+
+def test_trajectory_workflows_do_not_own_frame_iteration():
+    """Mapping and HENM workflows delegate their frame loops."""
+    for name in ("mapping.py", "henm.py"):
+        path = SRC_ROOT / "workflows" / name
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        frame_loops = [
+            loop
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.For, ast.AsyncFor))
+            for loop in (node,)
+            if any(
+                isinstance(candidate, ast.Call)
+                and isinstance(candidate.func, ast.Attribute)
+                and candidate.func.attr == "iter_local"
+                for candidate in ast.walk(loop.iter)
+            )
+        ]
+        assert not frame_loops, f"{name} owns a distributed trajectory frame loop"
+
+
+SUBPACKAGES = sorted(
+    path.parent.name for path in SRC_ROOT.glob("*/__init__.py")
+)
+
+
+@pytest.mark.parametrize("subpackage", SUBPACKAGES)
+def test_subpackage_imports_first_in_a_fresh_interpreter(subpackage):
+    """No import cycle depends on which AceCG subpackage is imported first."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(SRC_ROOT.parent), env.get("PYTHONPATH")))
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", f"import AceCG.{subpackage}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+

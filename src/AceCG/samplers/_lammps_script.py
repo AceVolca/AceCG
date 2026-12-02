@@ -28,33 +28,13 @@ from ..io.lammps_input import (
 
 @dataclass(frozen=True)
 class LammpsScriptInfo:
-    """Metadata extracted from a LAMMPS input script."""
+    """Sampler-relevant paths extracted from a LAMMPS input script."""
 
     input_path: Path
-    read_data_path: Path
-    last_dump_path: Path
-    last_dump_style: str
-    write_data_path: Optional[Path]
-
-    @property
-    def init_data_path(self) -> Path:
-        """Return the initial LAMMPS data file path referenced by ``read_data``."""
-        return self.read_data_path
-
-    @property
-    def trajectory_path(self) -> Path:
-        """Return the trajectory dump path produced by the script."""
-        return self.last_dump_path
-
-    @property
-    def trajectory_format(self) -> Optional[str]:
-        """Return the inferred MDAnalysis format token for the trajectory dump."""
-        return _INFERRED_TRAJECTORY_FORMAT_BY_DUMP_STYLE.get(self.last_dump_style)
-
-    @property
-    def checkpoint_path(self) -> Optional[Path]:
-        """Return the replay/checkpoint data path produced by ``write_data``."""
-        return self.write_data_path
+    init_data_path: Path  # the single ``read_data`` file
+    trajectory_path: Path  # the last coordinate-bearing ``dump``
+    trajectory_format: str  # MDAnalysis format of that dump
+    checkpoint_path: Optional[Path]  # the last ``write_data``, used for replay
 
 
 _INFERRED_TRAJECTORY_FORMAT_BY_DUMP_STYLE = {
@@ -244,8 +224,8 @@ def parse_lammps_script(script_path: Path) -> LammpsScriptInfo:
     last_style, last_dump = dumps[-1]
     return LammpsScriptInfo(
         input_path=script_path,
-        read_data_path=Path(read_data_paths[0]),
-        last_dump_path=Path(last_dump),
-        last_dump_style=last_style,
-        write_data_path=Path(write_data_paths[-1]) if write_data_paths else None,
+        init_data_path=Path(read_data_paths[0]),
+        trajectory_path=Path(last_dump),
+        trajectory_format=_INFERRED_TRAJECTORY_FORMAT_BY_DUMP_STYLE[last_style],
+        checkpoint_path=Path(write_data_paths[-1]) if write_data_paths else None,
     )

@@ -45,10 +45,7 @@ def _parse_total_steps(log_path: Path) -> Optional[int]:
     """Extract total steps from the last ``Loop time`` line in a LAMMPS log."""
     if not log_path.exists():
         return None
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return None
+    text = log_path.read_text(encoding="utf-8", errors="replace")
     matches = re.findall(
         r"Loop time of\s+[\d.eE+\-]+\s+on\s+\d+\s+procs?\s+for\s+(\d+)\s+steps",
         text,
@@ -180,7 +177,7 @@ def preflight_benchmark(
 
         except subprocess.TimeoutExpired:
             trial["error"] = f"timeout after {timeout:.1f}s"
-        except Exception as exc:
+        except OSError as exc:
             trial["error"] = f"{type(exc).__name__}: {exc}"
 
         trials.append(trial)

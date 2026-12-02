@@ -1,0 +1,52 @@
+# One-site water IBI starting from the acg-ib forcefield. It reuses the
+# target distributions acg-ib computed. Replace REPLACE with the run id.
+
+[system]
+topology_file = ../../../data/water_1site/topology/system.data
+forcefield_path = ../../../experiments/prod/water_ibi_REPLACE/results/ib/ff/water.settings
+pair_style = table
+table_fit = bspline
+table_fit_overrides = {"n_coeffs": 52}
+type_names = {1: "SL"}
+exclude = 111
+cutoff = 7.0
+
+[training]
+method = ibi
+temperature = 298.15
+lr = 0.2
+n_epochs = 50
+start_epoch = 0
+seed = 5857
+output_dir = ../../../experiments/prod/water_ibi_REPLACE/results/ibi
+
+[sampling]
+input = ../../../data/water_1site/lammps/in.ibi.lmp
+engine_command = lmp
+replay_mode = latest
+trajectory_format = LAMMPSDUMP
+ncores = 48
+archive_trajectory = true
+sim_var = {"SEED_VEL": "6209"}
+
+[scheduler]
+task_timeout = 7200
+python_exe = python
+mpirun_path = /software/intel/oneapi_hpc_2022.1/mpi/2021.5.0/bin/mpirun
+
+[aa_ref]
+all_atom_data_path = ../../../experiments/prod/water_ibi_REPLACE/results/ib/aa_precompute/aa_distributions.pkl
+ref_type_names = {1: "SL"}
+
+[ibi]
+pair_r_min = 2.375
+r_max = 7.0
+nbins_pair = 93
+probability_floor = 1e-8
+smoothing_window = 9
+smoothing_order = 3
+taper_bins = 10
+minimum_support_fraction = 0.95
+consecutive_iterations = 3
+weighted_rms_tolerance = 0.05
+update_rms_tolerance = 0.02

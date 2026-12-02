@@ -7,26 +7,28 @@ from __future__ import annotations
 
 import pickle
 import sys
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
 from ..configs.models import ACGConfig, FMInteractionSpec
 from ..configs.parser import validate_fm_spec_domain
 from ..configs.utils import parse_pair_style_options
-from ..fitters import TABLE_FITTERS
+from ..fitters import (
+    BSplineTableFitter,
+    DihedralBSplineTableFitter,
+    MultiGaussianTableFitter,
+)
 from ..io.logger import get_screen_logger
 from ..io.forcefield import ReadLmpFF, resolve_source_table_entries
 from ..io.tables import export_tables
 from ..potentials.bspline import BSplinePotential
 from ..potentials.dihedral_bspline import DihedralBSplinePotential
-from ..schedulers.task_runner import run_post
 from ..topology.forcefield import Forcefield
 from ..topology.types import InteractionKey
 from ..trainers import FMTrainerAnalytic
 from .base import BaseWorkflow, _run_workflow_cli
-from .sampling import _BOLTZMANN_KCAL, resolve_aa_noise_sigma
+from .sampling import resolve_aa_noise_sigma
 
 logger = get_screen_logger("fm")
 
@@ -213,16 +215,10 @@ class FMWorkflow(BaseWorkflow):
 
         if self._use_solver:
             batch = self._run_post_accumulation(step_index=0)
-            if batch is None:
-                return {
-                    "epochs": 0,
-                    "results": [],
-                    "validation": self._validation_result_payload(),
-                }
             batch["step_index"] = 0
             result = self.trainer_or_solver.solve(batch)
             self.forcefield.update_params(self.trainer_or_solver.get_params())
-            table_manifest = self._export_table_bundle()
+            tables = self._export_table_bundle()
             if self._validation_enabled():
                 self._run_validation_blocking(label="final", epoch=0)
             logger.info("Solver result: %s", result)
@@ -230,7 +226,7 @@ class FMWorkflow(BaseWorkflow):
                 "epochs": 1,
                 "results": [result],
                 "table_dir": str(self.output_dir / "tables"),
-                "table_manifest": table_manifest,
+                "tables": tables,
                 "validation": self._validation_result_payload(),
             }
 
@@ -238,8 +234,6 @@ class FMWorkflow(BaseWorkflow):
         results = []
         for epoch in range(cfg.training.n_epochs):
             batch = self._run_post_accumulation(step_index=epoch)
-            if batch is None:
-                continue
             batch["step_index"] = epoch
             out = self.trainer_or_solver.step(batch)
             self.forcefield.update_params(self.trainer_or_solver.get_params())
@@ -254,25 +248,24 @@ class FMWorkflow(BaseWorkflow):
             last_epoch = int(cfg.training.n_epochs) - 1
             if last_epoch < 0 or not self._validation_due_after_epoch(last_epoch):
                 self._run_validation_blocking(label="final", epoch=last_epoch)
-        table_manifest = self._export_table_bundle() if results else {"tables": {}}
+        tables = self._export_table_bundle() if results else {}
         return {
             "epochs": len(results),
             "results": results,
             "table_dir": str(self.output_dir / "tables"),
-            "table_manifest": table_manifest,
+            "tables": tables,
             "validation": self._validation_result_payload(),
         }
 
     def _export_table_bundle(self) -> Dict[str, Any]:
-        """Export solved FM tables into the run root for downstream comparisons."""
+        """Export the solved FM tables under ``output_dir/tables``; ``{stem: entry}``."""
         if not self._fm_runtime_specs:
-            return {"tables": {}}
-        export_forcefield = self._trainable_export_forcefield()
+            return {}
         return export_tables(
             {"interactions": self._fm_runtime_specs},
-            export_forcefield,
+            self._trainable_export_forcefield(),
             self.output_dir / "tables",
-        )
+        )["tables"]
 
     def _trainable_export_forcefield(self) -> Forcefield:
         """Return only optimizer-active potentials for FM table export."""
@@ -288,9 +281,7 @@ class FMWorkflow(BaseWorkflow):
                 data.setdefault(key, []).append(pot)
         return Forcefield(data)
 
-    def _run_post_accumulation(
-        self, *, step_index: int = 0
-    ) -> Optional[Dict[str, Any]]:
+    def _run_post_accumulation(self, *, step_index: int = 0) -> Dict[str, Any]:
         """Serialize forcefield, invoke compute engine via scheduler, read batch."""
         cfg = self.config
         work_dir = self.output_dir / f"fm_step_{step_index:04d}"
@@ -307,59 +298,16 @@ class FMWorkflow(BaseWorkflow):
             pickle.dump(forcefield_snapshot, f, protocol=pickle.HIGHEST_PROTOCOL)
 
         output_file = work_dir / "fm_batch.pkl"
-
-        # Build one-pass spec following the no-frame-cache engine contract.
-        spec: Dict[str, Any] = {
-            "work_dir": str(work_dir),
-            "forcefield_path": str(ff_path),
-            "topology": str(self._resolve_config_path(cfg.system.topology_file)),
-            "trajectory": [
-                str(self._resolve_config_path(t))
-                for t in cfg.aa_ref.trajectory_files
-            ],
-            "trajectory_format": cfg.aa_ref.trajectory_format,
-            "exclude_bonded": cfg.system.exclude_bonded,
-            "exclude_option": cfg.system.exclude_option,
-            "cutoff": cfg.system.cutoff,
-            "step_index": int(step_index),
-            "steps": [
-                {
-                    "step_mode": "fm",
-                    "name": "fm",
-                    "output_file": str(output_file),
-                }
-            ],
-        }
+        spec = self._aa_reference_spec(
+            work_dir=work_dir,
+            forcefield_path=ff_path,
+            steps=[{"step_mode": "fm", "name": "fm", "output_file": str(output_file)}],
+        )
+        spec["step_index"] = int(step_index)
         noise_spec = self._fm_noise_runtime_spec(step_index)
         if noise_spec is not None:
             spec["noise"] = noise_spec
-        if cfg.system.type_names is not None:
-            spec["atom_type_name_aliases"] = cfg.system.type_names
-
-        # Frame subsetting
-        if cfg.aa_ref.every != 1:
-            spec["every"] = cfg.aa_ref.every
-        if cfg.aa_ref.skip_frames > 0:
-            spec["frame_start"] = cfg.aa_ref.skip_frames
-        if cfg.aa_ref.n_frames > 0:
-            spec["frame_end"] = cfg.aa_ref.skip_frames + cfg.aa_ref.n_frames
-        self._apply_post_runtime_options(spec)
-
-        # Delegate MPI launch to the scheduler's run_post
-        run_post(
-            spec,
-            self.resource_pool,
-            run_dir=work_dir,
-            python_exe=cfg.scheduler.python_exe or None,
-        )
-
-        if not output_file.exists():
-            logger.warning("FM accumulation produced no output at step %d", step_index)
-            return None
-
-        with open(output_file, "rb") as f:
-            batch = pickle.load(f)
-        return batch
+        return self._run_post(spec, output_file)
 
     def _fm_noise_runtime_spec(self, step_index: int) -> Optional[Dict[str, Any]]:
         noise = self.config.aa_ref.noise
@@ -376,21 +324,8 @@ class FMWorkflow(BaseWorkflow):
         if int(noise.subsample_per_epoch) > 0:
             runtime["subsample_seed"] = int(noise.seed) + int(step_index)
         if float(noise.force_mix_ratio) > 0.0:
-            temperature = self.config.training.temperature
-            if temperature is None or float(temperature) <= 0.0:
-                raise ValueError(
-                    "noise_force_mix_ratio requires training.temperature or training.beta."
-                )
-            runtime["beta"] = 1.0 / (_BOLTZMANN_KCAL * float(temperature))
+            runtime["beta"] = self._derive_beta()
         return runtime
-
-    def _apply_post_runtime_options(self, spec: Dict[str, Any]) -> None:
-        if self.config.sampling.perf_trace:
-            spec["perf_trace"] = True
-            interval = self.config.sampling.extras.get("heartbeat_interval", 25)
-            spec["heartbeat_interval"] = int(interval)
-        if bool(self.config.sampling.extras.get("perf_trace_all_ranks", False)):
-            spec["perf_trace_all_ranks"] = True
 
 
 # ─── Module-private helpers ───────────────────────────────────────────
@@ -465,8 +400,7 @@ def _fit_potential(
                     "Unsupported dihedral B-spline overrides: "
                     f"{sorted(model_overrides)}"
                 )
-            fitter = TABLE_FITTERS.create(
-                "dihedral_bspline",
+            fitter = DihedralBSplineTableFitter(
                 n_coeffs=spec.model_size,
                 degree=degree,
                 boundary_mode=boundary_mode,
@@ -481,14 +415,10 @@ def _fit_potential(
                 table_name=table_name,
             )
         model_overrides["bonded"] = (spec.style != "pair")
-        fitter = TABLE_FITTERS.create(
-            "bspline", n_coeffs=spec.model_size, **model_overrides
-        )
+        fitter = BSplineTableFitter(n_coeffs=spec.model_size, **model_overrides)
     elif spec.model == "multigaussian":
         _assert_no_size_override(model_overrides, "n_gauss", spec.model_size)
-        fitter = TABLE_FITTERS.create(
-            "multigaussian", n_gauss=spec.model_size, **model_overrides
-        )
+        fitter = MultiGaussianTableFitter(n_gauss=spec.model_size, **model_overrides)
     else:
         raise ValueError(f"Unsupported FM model {spec.model!r}.")
     return fitter.fit(

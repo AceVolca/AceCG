@@ -8,8 +8,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..base import BaseTrainer
-from ...potentials.base import BasePotential
-from ...topology.types import InteractionKey
 
 try:
     from typing import TypedDict, NotRequired
@@ -105,11 +103,6 @@ class FMTrainerAnalytic(BaseTrainer):
             "dict; diagnostics (nframe, step_index, grad_norm, update_norm)"
         ),
     }
-
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with `batch` and `return` schema for introspection."""
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
 
     def get_offsets(self) -> List[slice]:
         """Return parameter slices for each interaction in the forcefield.

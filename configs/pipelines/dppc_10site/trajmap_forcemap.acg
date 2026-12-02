@@ -1,0 +1,43 @@
+[aa]
+topology = ../../../data/dppc_10site/aa/NVT.tpr
+trajectory_files = ../../../data/dppc_10site/aa/NVT.trr
+trajectory_format = TRR
+skip_frames = 0
+every = 1
+n_frames = 2001
+include_forces = true
+include_velocities = false
+
+[mapping]
+map_file = ../../../data/dppc_10site/mapping/dppc_10site.yaml
+index_base = 0
+mol_reference = first
+resname = DPPC
+strict_weights = true
+use_topology_masses = true
+
+[force_mapping]
+method = optimal_linear
+scope = per_template
+backend = compare
+l2_regularization = 0.0
+constraints = h-bonds
+constraint_algorithm = LINCS
+fit_every = 1
+fit_n_frames = 2001
+artifact_name = force_map.npz
+max_covariance_bytes = 2147483648
+
+[trajmap]
+output_dir = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap
+trajectory_name = cg.trr
+topology_name = cg.data
+write_gro = true
+unwrap = molecule
+wrap = true
+triclinic = exact
+precision = float64
+merge_segments = true
+keep_segments = false
+overwrite = false
+

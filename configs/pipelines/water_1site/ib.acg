@@ -1,0 +1,36 @@
+# One-site water inverse Boltzmann: fit the SL-SL force basis to the target
+# RDF of the mapped reference trajectory. Replace REPLACE with the run id.
+
+[system]
+topology_file = ../../../data/water_1site/topology/system.data
+forcefield_path = ../../../data/water_1site/lammps/water.settings
+pair_style = table
+table_fit = bspline
+table_fit_overrides = {"n_coeffs": 52}
+type_names = {1: "SL"}
+exclude = 111
+cutoff = 7.0
+
+[training]
+method = ib
+temperature = 298.15
+seed = 5857
+output_dir = ../../../experiments/prod/water_ibi_REPLACE/results/ib
+
+[scheduler]
+python_exe = python
+mpirun_path = /software/intel/oneapi_hpc_2022.1/mpi/2021.5.0/bin/mpirun
+
+[aa_ref]
+trajectory_files = ["../../../data/water_1site/trajectories/reference.lammpstrj"]
+trajectory_format = LAMMPSDUMP
+ref_type_names = {1: "SL"}
+
+[ibi]
+pair_r_min = 2.375
+r_max = 7.0
+nbins_pair = 93
+inner_repulsive_force = 75.0
+probability_floor = 1e-8
+smoothing_window = 9
+smoothing_order = 3

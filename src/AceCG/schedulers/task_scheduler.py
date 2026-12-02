@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional
 
 from ..io.logger import get_screen_logger
 from .mpi_backend import Placement
-from .resource_pool import ResourcePool, CpuLease, LeasePool, Placer, PlacementResult
+from .resource_pool import ResourcePool, LeasePool, Placer, PlacementResult
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +413,7 @@ class TaskScheduler:
                     for apid, (p, _, apr, _) in active.items():
                         try:
                             p.wait(timeout=5)
-                        except Exception:
+                        except subprocess.TimeoutExpired:
                             pass
                         self._untrack_pgid(apid)
                         for lease in apr.leases:
@@ -632,9 +632,6 @@ class TaskScheduler:
 
 def _read_timing(run_dir: str) -> Optional[Dict[str, Any]]:
     path = Path(run_dir) / "task_timing.json"
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return None
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))

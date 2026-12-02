@@ -20,7 +20,7 @@ It does not own trainer semantics, workflow training loops, or compute reducer m
 |---|---|
 | `io/trajectory.py` | Trajectory splitting, random frame reading, one-pass frame iteration |
 | `io/forcefield.py` | LAMMPS forcefield / mask I/O |
-| `io/coordinates.py` | AA-to-CG coordinate mapping and sanity checks |
+| `io/coordinates.py` | Periodic-box helpers: box classification, minimum image, wrapping |
 | `io/coordinates_writers.py` | `.gro` / `.pdb` / LAMMPS `.data` writing |
 | `io/tables.py` | Canonical table-section I/O and FM table-set export |
 | `io/lammps_input.py` | Shared LAMMPS input-file lexer and literal include resolver |
@@ -35,14 +35,17 @@ The most important trajectory entry points are standalone functions in `trajecto
 | Function | Purpose |
 |---|---|
 | `iter_frames(universe, ...)` | Canonical one-pass frame iterator for compute runtime and VP grower |
+| `MPITrajReader` | Rank-0 scan, broadcast plan, per-rank slices; keeps each rank's Universe for later passes until `close()` |
+| `lammps_dump.LammpsDumpReader` | AceCG's LAMMPS text-dump reader behind `open_universe` (MDAnalysis semantics, memory-mapped offsets, compiled parser) |
+| `lammps_dump.dump_frame_offsets(path)` | Byte offset of every frame of a dump, one memory-mapped search |
 | `read_lammpstrj_frames(path, frame_ids, ...)` | Random-access read for explicit frame-id lists |
-| `count_lammpstrj_frames_and_atoms(path)` | Lightweight scan of segment frame count and atom count |
+| `count_lammpstrj_frames_and_atoms(path)` | Frame count and constant atom count from the offset search |
 | `split_lammpstrj(...)` | Text-parser-based splitting for large trajectories |
 | `split_lammpstrj_mdanalysis(...)` | MDAnalysis-based splitting path |
 
 Developer contract:
 
-- `iter_frames()` is a first-class compute-layer entry point and returns `(frame_id, positions, box, forces)`.
+- `iter_frames()` is a first-class compute-layer entry point and yields `FrameRecord` mappings (`frame_id`, `positions`, `box`, optional `forces`, `velocities`, time fields).
 - Explicit `frame_ids` override `start/end/every`.
 - Whether forces are read is controlled by `include_forces` and by whether the trajectory contains force columns.
 
@@ -99,16 +102,11 @@ Important high-level entry points:
 
 | Function | Purpose |
 |---|---|
-| `build_CG_coords()` | Build CG beads from AA coordinates and mapping, optionally writing `.gro`, `.pdb`, or `.data` |
 | `write_lammps_data()` | Write LAMMPS data files with optional bonds / angles / dihedrals |
 | `write_gro()` / `write_pdb()` | Lightweight structure-file writing |
 
-`build_CG_coords()` handles:
-
-- reading YAML mapping or an in-memory mapping dict
-- mapping sanity checks
-- bead position and mass calculation from AA topology / trajectory
-- deciding whether to write files through `outputs={...}`
+AA-to-CG mapping is the TrajMap transformation (`topology.cgmap.CGMapSpec` plus
+the `compute.cgmap.CGMapper` frame kernel; see `12_trajmap.md`).
 
 `write_lammps_data()` is the lower-level writer. It currently supports:
 
@@ -117,7 +115,7 @@ Important high-level entry points:
 - triclinic boxes
 - image flags and wrapped coordinates
 
-When coordinates, type ids, and topology arrays are already available, call `write_lammps_data()` directly. When performing AA-to-CG mapping, use `build_CG_coords()`.
+When coordinates, type ids, and topology arrays are already available, call `write_lammps_data()` directly.
 
 ---
 

@@ -1,0 +1,32 @@
+# beta-tubulin (gdp_g01 + gdp_m01): two aligned monomer ensembles, one mapping.
+[mapping_input]
+topology_files = ["../../../data/mt_14pf_aa/topology/gdp_g01.pdb", "../../../data/mt_14pf_aa/topology/gdp_m01.pdb"]
+trajectory_files = ["../../../data/mt_14pf_aa/trajectories/monomer_aligned/gdp_g01.xtc", "../../../data/mt_14pf_aa/trajectories/monomer_aligned/gdp_m01.xtc"]
+selection = protein and name CA
+representation = trajectory
+already_aligned = true
+ensemble_weighting = equal_trajectory
+item_weighting = ones
+
+[mapping_objective]
+dynamic_weight = 1.0
+geometry_weight = 0.0
+fragment_weight = 0.0
+normalization = weighted_scatter
+
+[mapping_solver]
+method = unrestricted
+n_sites = 20
+n_starts = 32
+seeds = [18183, 23714, 15573, 32029, 6087, 18653, 18296, 12740, 19881, 17277, 24541, 24433, 332, 17050, 15162, 2935, 22137, 20027, 10806, 18669, 17572, 4690, 23422, 16439, 31404, 20928, 18063, 3104, 2781, 14551, 16508, 14498]
+max_lloyd_passes = 100
+max_refinement_passes = 20
+retain_top = 5
+retain_relative_objective = 0.01
+
+[mapping_output]
+output_dir = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/mapping/kmc/beta
+site_prefix = KMCB_
+coordinate_policy = ones
+force_policy = none
+overwrite = false

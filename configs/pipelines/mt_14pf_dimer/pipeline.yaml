@@ -1,0 +1,106 @@
+system: mt_14pf_aa
+purpose: [ED-CG, KMC-CG, trajmap, HeteroENM]
+run_root: experiments/prod/mt_14pf_dimer_REPLACE
+# Placeholders: RUN_ROOT is run_root; CONFIG is each listed config; SOLVER runs
+# over [ed, kmc].
+# The GDP-lattice tubulin dimer (n15 beta + E-site GDP, n16 alpha + N-site
+# GTP-Mg), MD-averaged and fitted: beta protein atoms 0-6624, GDP 6625-6664,
+# alpha protein 6665-13469, GTP-Mg 13470-13514. Each subunit map enters the
+# dimer map at the atom offset of its protein block.
+subunits:
+  beta:
+    monomers: [gdp_g01, gdp_m01]
+    dimer_monomer: gdp_m01
+    dimer_atom_offset: 0
+  alpha:
+    monomers: [gdp_g02, gdp_m02]
+    dimer_monomer: gdp_m02
+    dimer_atom_offset: 6665
+stages:
+  - id: validate_sources
+    needs: []
+    command: >-
+      python scripts/validate_pipeline_inputs.py
+      configs/pipelines/mt_14pf_dimer/pipeline.yaml
+      --output RUN_ROOT/results/source_validation.json
+    outputs: [results/source_validation.json]
+  - id: mapping_ed
+    needs: [validate_sources]
+    configs: [ed_beta.acg, ed_alpha.acg]
+    command: acg-mapopt CONFIG
+    outputs: [results/mapping/ed/beta/mapping.yaml, results/mapping/ed/alpha/mapping.yaml]
+  - id: mapping_kmc
+    needs: [validate_sources]
+    configs: [kmc_beta.acg, kmc_alpha.acg]
+    command: acg-mapopt CONFIG
+    outputs: [results/mapping/kmc/beta/mapping.yaml, results/mapping/kmc/alpha/mapping.yaml]
+  - id: dimer_mapping
+    needs: [mapping_ed, mapping_kmc]
+    contract: >-
+      one mapping YAML whose two molecule blocks are the beta map at atom
+      offset 0 and the alpha map at atom offset 6665 of
+      data/mt_14pf_aa/trajectories/dimer/GDP_1dimer_md_avgfit_topo.pdb; 20 + 20 sites
+    command: >-
+      mkdir -p RUN_ROOT/results/mapping/SOLVER/dimer &&
+      python -c "from AceCG.topology.cgmap import load_mapping_yaml;
+      from AceCG.topology.cgmap_builder import combine_mappings, write_mapping_yaml;
+      maps = 'RUN_ROOT/results/mapping/SOLVER';
+      write_mapping_yaml(combine_mappings([(load_mapping_yaml(maps + '/beta/mapping.yaml'), 0),
+      (load_mapping_yaml(maps + '/alpha/mapping.yaml'), 6665)]), maps + '/dimer/mapping.yaml')"
+    outputs: ["results/mapping/{solver}/dimer/mapping.yaml"]
+  - id: trajmap_dimer
+    needs: [dimer_mapping]
+    configs: [trajmap_ed.acg, trajmap_kmc.acg]
+    command: acg-trajmap CONFIG
+    contract: >-
+      map the fitted (already whole) AA dimer trajectory to 40 CG sites with
+      unwrap = none; positions only, no force map
+    outputs: ["results/cg_dimer/{solver}/dimer_40site.xtc", "results/cg_dimer/{solver}/dimer_40site.data"]
+  - id: henm_sweep
+    needs: [trajmap_dimer]
+    configs: [henm_ed.acg, henm_kmc.acg]
+    command: acg-henm CONFIG
+    cutoffs_angstrom: [25, 30, 35, 40, 45, 50]
+    outputs: ["results/henm/{solver}/cutoff_{cutoff}A/henm.data", "results/henm/{solver}/cutoff_{cutoff}A/result.npz"]
+  - id: harmonic_replica_md
+    needs: [henm_sweep]
+    replicas: 3
+    seeds: [30755, 29405, 5349]
+    timestep_fs: 2
+    equilibration_ns: 0.2
+    production_ns: 2.0
+    dump_ps: 1
+    temperature_kelvin: 310
+    contract: bonds only; remove linear and angular momentum per connected component
+    command: >-
+      python scripts/run_henm_replicas.py --henm-root RUN_ROOT/results/henm/SOLVER
+      --cutoffs 25 30 35 40 45 50 --seeds 30755 29405 5349
+      --engine lmp --max-parallel 3
+  - id: rmsf_validation
+    needs: [harmonic_replica_md]
+    alignment: independent_rigid_alignment_per_connected_component
+    gates:
+      pearson_min: 0.90
+      nrmse_max: 0.20
+      replica_nrmse_max: 0.10
+    command: >-
+      python scripts/validate_henm_rmsf.py
+      --reference RUN_ROOT/results/cg_dimer/SOLVER/dimer_40site.xtc
+      --reference-topology RUN_ROOT/results/cg_dimer/SOLVER/dimer_40site.data
+      --henm-root RUN_ROOT/results/henm/SOLVER
+      --cutoffs 25 30 35 40 45 50
+      --output RUN_ROOT/results/henm/SOLVER/rmsf_validation.json
+    selection: smallest passing cutoff; otherwise extend best two NRMSE candidates to 10 ns
+    status: >-
+      to be rerun on the average-structure (Procrustes) networks; the earlier
+      mean-distance networks passed no cutoff at 2 ns (MD edge fluctuations
+      7-9% above the harmonic match)
+resources:
+  mapping: {nodes: 1, mpi: true}
+  trajmap: {nodes: 1, mpi: true}
+  henm: {nodes: 1, mpi: true}
+  replica_md: {nodes: 1, tasks_per_candidate: 3}
+acceptance:
+  site_counts: {subunit: 20, dimer: 40}
+  no_isolated_sites: true
+  outputs_under_run_root: true

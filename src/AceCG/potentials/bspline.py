@@ -19,7 +19,6 @@ Dynamic derivative accessors:
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 
 import numpy as np
 from scipy.interpolate import BSpline, PPoly
@@ -357,24 +356,13 @@ class BSplinePotential(BasePotential):
         gauge_shift = np.zeros(self.n_params(), dtype=float)
         if include_gauge and self.bonded:
             gauge_shift = self.basis_integrals(np.asarray([self._minimum_gauge_coordinate()], dtype=float))[0]
-        if hasattr(BSpline, "design_matrix"):
-            try:
-                payload = self._integral_basis_data()
-                if payload is not None:
-                    anti_knots, anti_degree, extrapolate, coeff_matrix, ref = payload
-                    dm = BSpline.design_matrix(
-                        r_eval,
-                        anti_knots,
-                        anti_degree,
-                        extrapolate=extrapolate,
-                    )
-                    row_sum = np.asarray(dm.sum(axis=0), dtype=float).reshape(-1)
-                    return -(row_sum @ coeff_matrix - r_eval.size * ref) + r_eval.size * gauge_shift
-            except (TypeError, ValueError):
-                # The sparse SciPy fast path is optional; fall back to the dense
-                # path when design_matrix/reduction semantics are incompatible.
-                pass
-        return -np.asarray(self.basis_integrals(r_eval), dtype=float).sum(axis=0) + r_eval.size * gauge_shift
+        if not np.isfinite(r_eval).all():
+            # A non-finite coordinate poisons the sum through its NaN row.
+            return -self.basis_integrals(r_eval).sum(axis=0) + r_eval.size * gauge_shift
+        anti_knots, anti_degree, coeff_matrix, ref = self._integral_basis_data()
+        dm = BSpline.design_matrix(r_eval, anti_knots, anti_degree, extrapolate=self.spline.extrapolate)
+        row_sum = np.asarray(dm.sum(axis=0), dtype=float).reshape(-1)
+        return -(row_sum @ coeff_matrix - r_eval.size * ref) + r_eval.size * gauge_shift
 
     def gauge_free_energy_grad_sum(self, r: np.ndarray) -> np.ndarray:
         """Return summed ``dU/dtheta`` without parameter-dependent gauge shifts."""
@@ -449,81 +437,56 @@ class BSplinePotential(BasePotential):
                     ).reshape(n_params)
             return out.reshape(r_arr.shape[:-1] + (n_params,))
 
+        # ``flat_active`` already excludes non-finite coordinates.
         r_eval = flat[flat_active]
         gauge_shift = np.zeros(n_params, dtype=float)
         if include_gauge and self.bonded:
             gauge_shift = self.basis_integrals(
                 np.asarray([self._minimum_gauge_coordinate()], dtype=float)
             )[0]
-        if hasattr(BSpline, "design_matrix"):
-            try:
-                payload = self._integral_basis_data()
-                if payload is not None:
-                    anti_knots, anti_degree, extrapolate, coeff_matrix, ref = payload
-                    dm = BSpline.design_matrix(
-                        r_eval,
-                        anti_knots,
-                        anti_degree,
-                        extrapolate=extrapolate,
-                    )
-                    sample_ids = np.repeat(
-                        np.arange(n_samples, dtype=np.int64),
-                        counts,
-                    )
-                    coo = dm.tocoo()
-                    n_basis = int(dm.shape[1])
-                    bins = (
-                        sample_ids[np.asarray(coo.row, dtype=np.int64)] * n_basis
-                        + np.asarray(coo.col, dtype=np.int64)
-                    )
-                    row_sums = np.bincount(
-                        bins,
-                        weights=np.asarray(coo.data, dtype=float),
-                        minlength=n_samples * n_basis,
-                    ).reshape(n_samples, n_basis)
-                    reduced = np.asarray(row_sums @ coeff_matrix, dtype=float)
-                    reduced -= counts[:, None] * ref[None, :]
-                    out = -reduced + counts[:, None] * gauge_shift[None, :]
-                    return out.reshape(r_arr.shape[:-1] + (n_params,))
-            except Exception:
-                pass
-
-        for i, row in enumerate(flat):
-            rv = row[flat_active[i]]
-            if rv.size:
-                out[i] = np.asarray(
-                    self._energy_grad_sum_1d(rv, include_gauge=include_gauge),
-                    dtype=float,
-                ).reshape(n_params)
+        anti_knots, anti_degree, coeff_matrix, ref = self._integral_basis_data()
+        dm = BSpline.design_matrix(r_eval, anti_knots, anti_degree, extrapolate=self.spline.extrapolate)
+        sample_ids = np.repeat(np.arange(n_samples, dtype=np.int64), counts)
+        coo = dm.tocoo()
+        n_basis = int(dm.shape[1])
+        bins = (
+            sample_ids[np.asarray(coo.row, dtype=np.int64)] * n_basis
+            + np.asarray(coo.col, dtype=np.int64)
+        )
+        row_sums = np.bincount(
+            bins,
+            weights=np.asarray(coo.data, dtype=float),
+            minlength=n_samples * n_basis,
+        ).reshape(n_samples, n_basis)
+        reduced = np.asarray(row_sums @ coeff_matrix, dtype=float)
+        reduced -= counts[:, None] * ref[None, :]
+        out = -reduced + counts[:, None] * gauge_shift[None, :]
         return out.reshape(r_arr.shape[:-1] + (n_params,))
 
     def force_grad(self, r: np.ndarray):
-        """Return ``dF/dtheta`` via the force-basis design matrix."""
-        r_arr = np.asarray(r, dtype=float)
-        r_flat = r_arr.reshape(-1)
-        if r_flat.size == 0:
+        """Return ``dF/dtheta`` via the force-basis design matrix.
+
+        Finite one-dimensional ``r`` gets sparse CSR rows for the pair
+        projector. Batched ``r`` (the force kernel owns sparse batch
+        accumulation) and non-finite ``r`` get dense rows.
+        """
+        r_arr = np.atleast_1d(np.asarray(r, dtype=float))
+        if r_arr.size == 0:
             return np.empty(r_arr.shape + (self.n_params(),), dtype=float)
-        if r_arr.ndim > 1:
-            dense = self.basis_values(r_arr)
-            if np.isfinite(self.cutoff) and np.any(r_arr > self.cutoff):
-                dense = np.asarray(dense, dtype=float)
-                dense[r_arr > self.cutoff, :] = 0.0
-            return dense
-        sparse = self.basis_values_sparse(r_flat)
-        if sparse is not None:
-            if np.isfinite(self.cutoff) and np.any(r_flat > self.cutoff):
-                coo = sparse.tocoo()
-                keep = r_flat[np.asarray(coo.row, dtype=np.int64)] <= self.cutoff
-                return coo_matrix(
-                    (coo.data[keep], (coo.row[keep], coo.col[keep])),
-                    shape=coo.shape,
-                ).tocsr()
-            return sparse
-        if np.isfinite(self.cutoff) and np.any(r_flat > self.cutoff):
-            dense = self.basis_values(r_flat)
-            dense[r_flat > self.cutoff, :] = 0.0
-            return dense
-        return self.basis_values(r_flat)
+        beyond_cutoff = np.isfinite(self.cutoff) & (r_arr > self.cutoff)
+        if r_arr.ndim == 1 and np.isfinite(r_arr).all():
+            sparse = self.basis_values_sparse(r_arr)
+            if not beyond_cutoff.any():
+                return sparse
+            coo = sparse.tocoo()
+            keep = ~beyond_cutoff[coo.row]
+            return coo_matrix(
+                (coo.data[keep], (coo.row[keep], coo.col[keep])),
+                shape=coo.shape,
+            ).tocsr()
+        dense = self.basis_values(r_arr)
+        dense[beyond_cutoff] = 0.0
+        return dense
 
     # ------------------------------------------------------------------
     # Basis function accessors
@@ -534,86 +497,104 @@ class BSplinePotential(BasePotential):
         bank = self._basis_bank(0)
         return bank[i](np.asarray(r, dtype=float))
 
-    @lru_cache(maxsize=16)
+    # ------------------------------------------------------------------
+    # Per-instance basis caches
+    # ------------------------------------------------------------------
+    #
+    # The banks depend on the knots, degree and extrapolation only, so they
+    # live in ``self.__dict__["_basis_cache"]`` next to the spline they were
+    # built from and are rebuilt whenever ``self.spline`` is replaced. They are
+    # derived data: ``__getstate__`` drops them, so pickles sent to MPI ranks
+    # and deep copies stay as small as the spline itself.
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_basis_cache", None)
+        return state
+
+    def _cache(self) -> dict:
+        cache = self.__dict__.get("_basis_cache")
+        if cache is None or cache["spline"] is not self.spline:
+            cache = {"spline": self.spline, "banks": {}, "integral": None}
+            self.__dict__["_basis_cache"] = cache
+        return cache
+
     def _basis_bank(self, deriv_order: int):
-        """Cache of per-basis-function splines.
+        """Per-basis-function splines, cached on the instance.
 
         deriv_order > 0: d^n B_i / dr^n
         deriv_order = 0: B_i(r)
         deriv_order < 0: |deriv_order|-fold antiderivative of B_i
         """
-        n_params = len(self._params)
-        eye = np.eye(n_params, dtype=float)
-        bank = []
-        for i in range(n_params):
-            sp = BSpline(self.knots, eye[i], self.degree, extrapolate=self.spline.extrapolate)
-            if deriv_order > 0:
-                sp = sp.derivative(deriv_order)
-            elif deriv_order < 0:
-                sp = sp.antiderivative(-deriv_order)
-            bank.append(sp)
+        banks = self._cache()["banks"]
+        bank = banks.get(deriv_order)
+        if bank is None:
+            n_params = len(self._params)
+            eye = np.eye(n_params, dtype=float)
+            bank = []
+            for i in range(n_params):
+                sp = BSpline(self.knots, eye[i], self.degree, extrapolate=self.spline.extrapolate)
+                if deriv_order > 0:
+                    sp = sp.derivative(deriv_order)
+                elif deriv_order < 0:
+                    sp = sp.antiderivative(-deriv_order)
+                bank.append(sp)
+            banks[deriv_order] = bank
         return bank
 
+    def _evaluate_bank(self, deriv_order: int, r: np.ndarray) -> np.ndarray:
+        """Evaluate every per-basis spline of ``_basis_bank(deriv_order)`` at 1-D ``r``."""
+        bank = self._basis_bank(deriv_order)
+        out = np.empty((r.size, len(bank)), dtype=float)
+        for i, sp in enumerate(bank):
+            out[:, i] = sp(r)
+        return out
+
+    # ``BSpline.design_matrix`` gives the same values as per-basis evaluation
+    # but rejects non-finite coordinates. Those inputs take the per-basis bank,
+    # which propagates them pointwise exactly like ``force()`` and ``value()``.
+
     def basis_values(self, r: np.ndarray) -> np.ndarray:
-        """Force basis matrix B_i(r), shape (n_samples, n_params).
+        """Force basis matrix B_i(r), shape ``r.shape + (n_params,)``.
 
         Under force-basis semantics: B_i(r) = ∂F/∂c_i.
         """
         r_arr = np.asarray(r, dtype=float)
-        r = r_arr.ravel()
-        n_params = len(self._params)
-        if r.size == 0:
-            return np.empty(r_arr.shape + (n_params,), dtype=float)
-        if hasattr(BSpline, "design_matrix"):
-            try:
-                dm = BSpline.design_matrix(r, self.knots, self.degree, extrapolate=self.spline.extrapolate)
-                return np.asarray(dm.toarray(), dtype=float).reshape(r_arr.shape + (n_params,))
-            except Exception:
-                pass
-        bank = self._basis_bank(0)
-        out = np.empty((r.size, len(bank)), dtype=float)
-        for i, sp in enumerate(bank):
-            out[:, i] = sp(r)
-        return out.reshape(r_arr.shape + (len(bank),))
+        r_flat = r_arr.ravel()
+        if np.isfinite(r_flat).all():
+            out = self.basis_values_sparse(r_flat).toarray()
+        else:
+            out = self._evaluate_bank(0, r_flat)
+        return out.reshape(r_arr.shape + (self.n_params(),))
 
     def basis_values_sparse(self, r: np.ndarray):
-        """Sparse force basis matrix (for pair projector optimization)."""
-        r = np.asarray(r, dtype=float).ravel()
-        n_params = len(self._params)
-        if r.size == 0:
-            return None
-        if hasattr(BSpline, "design_matrix"):
-            try:
-                return BSpline.design_matrix(r, self.knots, self.degree, extrapolate=self.spline.extrapolate)
-            except Exception:
-                return None
-        return None
+        """Sparse CSR force basis matrix at finite ``r`` (pair projector fast path)."""
+        r_flat = np.asarray(r, dtype=float).ravel()
+        return BSpline.design_matrix(r_flat, self.knots, self.degree, extrapolate=self.spline.extrapolate)
 
     def basis_derivatives(self, r: np.ndarray) -> np.ndarray:
-        """Derivative of force basis dB_i/dr, shape (n_samples, n_params)."""
+        """Derivative of force basis dB_i/dr, shape ``r.shape + (n_params,)``."""
         r_arr = np.asarray(r, dtype=float)
-        r = r_arr.ravel()
-        bank = self._basis_bank(1)
-        if r.size == 0:
-            return np.empty(r_arr.shape + (len(bank),), dtype=float)
-        out = np.empty((r.size, len(bank)), dtype=float)
-        for i, sp in enumerate(bank):
-            out[:, i] = sp(r)
-        return out.reshape(r_arr.shape + (len(bank),))
+        return self._evaluate_bank(1, r_arr.ravel()).reshape(r_arr.shape + (self.n_params(),))
 
-    @lru_cache(maxsize=1)
     def _integral_basis_data(self):
-        """Return cached data for vectorized integrated-basis evaluation."""
-        bank = self._basis_bank(-1)
-        if not bank:
-            return None
-        anti0 = bank[0]
-        n_active_basis = anti0.t.size - anti0.k - 1
-        coeff_matrix = np.column_stack(
-            [np.asarray(sp.c[:n_active_basis], dtype=float) for sp in bank]
-        )
-        ref = np.asarray([sp(self._r_ref) for sp in bank], dtype=float)
-        return anti0.t, anti0.k, anti0.extrapolate, coeff_matrix, ref
+        """Antiderivative knots/degree, per-basis coefficients, and ``I_i(r_ref)``.
+
+        Cached per instance; ``I_i(r_ref)`` is recomputed when ``cutoff``
+        moves ``r_ref``.
+        """
+        cache = self._cache()
+        r_ref = self._r_ref
+        if cache["integral"] is None or cache["integral"][0] != r_ref:
+            bank = self._basis_bank(-1)
+            anti0 = bank[0]
+            n_active_basis = anti0.t.size - anti0.k - 1
+            coeff_matrix = np.column_stack(
+                [np.asarray(sp.c[:n_active_basis], dtype=float) for sp in bank]
+            )
+            ref = np.asarray([sp(r_ref) for sp in bank], dtype=float)
+            cache["integral"] = (r_ref, (anti0.t, anti0.k, coeff_matrix, ref))
+        return cache["integral"][1]
 
     def basis_integrals(self, r: np.ndarray) -> np.ndarray:
         """Raw integrated force basis I_i(r) = ∫_{r_ref}^{r} B_i(ξ) dξ.
@@ -622,32 +603,15 @@ class BSplinePotential(BasePotential):
         ``r_ref`` is the nonbonded cutoff-side raw reference.
         """
         r_arr = np.asarray(r, dtype=float)
-        r = r_arr.ravel()
-        n_params = len(self._params)
-        if r.size == 0:
-            return np.empty(r_arr.shape + (n_params,), dtype=float)
-        if hasattr(BSpline, "design_matrix"):
-            try:
-                payload = self._integral_basis_data()
-                if payload is not None:
-                    anti_knots, anti_degree, extrapolate, coeff_matrix, ref = payload
-                    dm = BSpline.design_matrix(
-                        r,
-                        anti_knots,
-                        anti_degree,
-                        extrapolate=extrapolate,
-                    )
-                    out = np.asarray(dm @ coeff_matrix, dtype=float)
-                    out -= ref[None, :]
-                    return out.reshape(r_arr.shape + (n_params,))
-            except Exception:
-                pass
-        bank = self._basis_bank(-1)
-        r_ref = self._r_ref
-        out = np.empty((r.size, len(bank)), dtype=float)
-        for i, anti in enumerate(bank):
-            out[:, i] = anti(r) - anti(r_ref)
-        return out.reshape(r_arr.shape + (len(bank),))
+        r_flat = r_arr.ravel()
+        anti_knots, anti_degree, coeff_matrix, ref = self._integral_basis_data()
+        if np.isfinite(r_flat).all():
+            dm = BSpline.design_matrix(r_flat, anti_knots, anti_degree, extrapolate=self.spline.extrapolate)
+            out = np.asarray(dm @ coeff_matrix, dtype=float)
+        else:
+            out = self._evaluate_bank(-1, r_flat)
+        out -= ref[None, :]
+        return out.reshape(r_arr.shape + (self.n_params(),))
 
     # ------------------------------------------------------------------
     # Dynamic derivative accessors (__getattr__)

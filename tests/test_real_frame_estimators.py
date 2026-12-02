@@ -269,16 +269,16 @@ def test_rem_gradient_pins_real_frame_values(statistics):
     )
     grad = out["grad"]
     assert grad.shape == (192,)
-    assert float(np.linalg.norm(grad)) == pytest.approx(784.8324125458, rel=1.0e-9)
-    assert float(grad.sum()) == pytest.approx(-4084.9553995016, rel=1.0e-9)
+    assert float(np.linalg.norm(grad)) == pytest.approx(784.8323103974, rel=1.0e-9)
+    assert float(grad.sum()) == pytest.approx(-4084.9548678319, rel=1.0e-9)
     np.testing.assert_allclose(
         grad[[3, 40, 100, 150, 191]],
         [
-            -8.4017354e00,
-            -5.8227342e00,
-            -4.0041175e01,
-            5.7610416e-03,
-            -3.7014969e00,
+            -8.4017343e+00,
+            -5.8227334e+00,
+            -4.0041170e+01,
+            5.7610409e-03,
+            -3.7014964e+00,
         ],
         rtol=1.0e-7,
     )
@@ -419,16 +419,16 @@ def test_cdrem_gradient_pins_real_frame_values(statistics):
     assert out["name"] == "CDREM"
     assert out["meta"]["n_x"] == 2
     assert grad.shape == (192,)
-    assert float(np.linalg.norm(grad)) == pytest.approx(213.0033004111, rel=1.0e-9)
-    assert float(grad.sum()) == pytest.approx(-137.7427452069, rel=1.0e-9)
+    assert float(np.linalg.norm(grad)) == pytest.approx(213.0032726881, rel=1.0e-9)
+    assert float(grad.sum()) == pytest.approx(-137.7427272793, rel=1.0e-9)
     np.testing.assert_allclose(
         grad[[3, 40, 100, 150, 191]],
         [
-            1.2117908e00,
-            -1.1526910e00,
-            -1.8659703e00,
-            1.5150456e-03,
-            1.0608093e00,
+            1.2117906e+00,
+            -1.1526908e+00,
+            -1.8659701e+00,
+            1.5150454e-03,
+            1.0608092e+00,
         ],
         rtol=1.0e-7,
     )

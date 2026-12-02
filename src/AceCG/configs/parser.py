@@ -18,6 +18,7 @@ from .models import (
     ConditioningConfig,
     FMInteractionSpec,
     FMTrainingSpecs,
+    IBIConfig,
     SamplingConfig,
     SchedulerConfig,
     SystemConfig,
@@ -33,6 +34,7 @@ from .utils import (
 from ..io.forcefield import ReadLmpFFBounds, ReadLmpFFMask
 from ..io.trajectory import format_for_path
 from ..topology.topology_array import TopologyArrays, collect_topology_arrays
+from ..units import K_B_KCAL_PER_MOL_K
 from ..topology.types import InteractionKey
 
 
@@ -42,7 +44,7 @@ class ACGConfigError(ValueError):
 
 # ─── Parser constants ─────────────────────────────────────────────────
 
-_SUPPORTED_METHODS = frozenset({"fm", "rem", "cdrem", "cdfm", "dsm"})
+_SUPPORTED_METHODS = frozenset({"fm", "rem", "cdrem", "cdfm", "dsm", "ib", "ibi"})
 _SUPPORTED_FM_METHODS = frozenset({"auto", "solver", "iterator"})
 _SUPPORTED_OPTIMIZER_TOKENS = frozenset(
     {
@@ -59,7 +61,7 @@ _SUPPORTED_OPTIMIZER_TOKENS = frozenset(
         "sgdmaskedoptimizer",
     }
 )
-_RESERVED_SECTIONS = frozenset({"vp", "conditioning"})
+_RESERVED_SECTIONS = frozenset({"vp", "conditioning", "ibi"})
 _KNOWN_SECTIONS = (
     frozenset({"system", "training", "sampling", "validation", "scheduler", "aa_ref"})
     | _RESERVED_SECTIONS
@@ -74,7 +76,6 @@ _SECTION_ALLOWED_KEYS: Dict[str, frozenset] = {
             "fixed_forcefield_path",
             "forcefield_mask_path",
             "forcefield_bounds_path",
-            "forcefield_format",
             "pair_style",
             "cutoff",
             "exclude",
@@ -95,7 +96,6 @@ _SECTION_ALLOWED_KEYS: Dict[str, frozenset] = {
             "lr",
             "n_epochs",
             "start_epoch",
-            "convergence_tol",
             "output_dir",
             "seed",
             "temperature",
@@ -196,6 +196,29 @@ _SECTION_ALLOWED_KEYS: Dict[str, frozenset] = {
             "post_n_ranks",
         }
     ),
+    "ibi": frozenset(
+        {
+            "inner_repulsive_force",
+            "weighted_rms_tolerance",
+            "update_rms_tolerance",
+            "consecutive_iterations",
+            "probability_floor",
+            "minimum_count",
+            "smoothing_window",
+            "smoothing_order",
+            "taper_bins",
+            "minimum_support_fraction",
+            "maximum_force",
+            "legacy_coordinate_pmf",
+            "pair_r_min",
+            "bond_r_min",
+            "r_max",
+            "nbins_pair",
+            "nbins_bond",
+            "nbins_angle",
+            "nbins_dihedral",
+        }
+    ),
 }
 _FM_SPEC_ALLOWED_KEYS = frozenset(
     {"pair_specs", "bond_specs", "angle_specs", "dihedral_specs"}
@@ -213,8 +236,6 @@ _AUTHORED_FM_EXPORT_RESOLUTION = {
     "angle": 0.5,
     "dihedral": 0.5,
 }
-
-_BOLTZMANN_KCAL = 0.001987204  # kcal/(mol·K)
 
 
 # ─── Public API ───────────────────────────────────────────────────────
@@ -347,6 +368,7 @@ def build_acg_config(
     fm_specs_raw = dict(raw.get("training.fm_specs", {}))
     vp_raw = dict(raw.get("vp", {}))
     conditioning_raw = dict(raw.get("conditioning", {}))
+    ibi_raw = dict(raw.get("ibi", {}))
 
     if "n_iterations" in training_raw:
         raise ACGConfigError(
@@ -361,6 +383,8 @@ def build_acg_config(
     _warn_unknown_keys("aa_ref", aa_ref_raw)
     if conditioning_raw:
         _warn_unknown_keys("conditioning", conditioning_raw)
+    if ibi_raw:
+        _warn_unknown_keys("ibi", ibi_raw)
 
     method = str(training_raw.get("method", "")).strip().lower()
     if method not in _SUPPORTED_METHODS:
@@ -395,7 +419,7 @@ def build_acg_config(
     if beta_raw is not None:
         if beta_raw <= 0:
             raise ACGConfigError("training.beta must be positive.")
-        temperature = 1.0 / (_BOLTZMANN_KCAL * beta_raw)
+        temperature = 1.0 / (K_B_KCAL_PER_MOL_K * beta_raw)
 
     fm_specs = _build_fm_training_specs(fm_specs_raw, method=method)
 
@@ -410,7 +434,6 @@ def build_acg_config(
     fixed_forcefield_path = _pop_optional_str(system_raw, "fixed_forcefield_path")
     forcefield_mask_path = _pop_optional_str(system_raw, "forcefield_mask_path")
     forcefield_bounds_path = _pop_optional_str(system_raw, "forcefield_bounds_path")
-    forcefield_format = _pop_optional_str(system_raw, "forcefield_format")
     pair_style = _pop_optional_str(system_raw, "pair_style")
     forcefield_spec_topology = None
     if forcefield_path or forcefield_mask_path or forcefield_bounds_path:
@@ -476,7 +499,6 @@ def build_acg_config(
         forcefield_mask=forcefield_mask,
         forcefield_bounds_path=forcefield_bounds_path,
         forcefield_bounds=forcefield_bounds,
-        forcefield_format=forcefield_format,
         pair_style=pair_style,
         cutoff=_pop_optional_float(system_raw, "cutoff"),
         exclude=exclude_raw,
@@ -510,9 +532,6 @@ def build_acg_config(
         lr=_pop_optional_float(training_raw, "lr"),
         n_epochs=_pop_optional_int(training_raw, "n_epochs", default=1),
         start_epoch=_pop_optional_int(training_raw, "start_epoch", default=0),
-        convergence_tol=_pop_optional_float(
-            training_raw, "convergence_tol", default=0.0
-        ),
         output_dir=_pop_optional_str(training_raw, "output_dir"),
         seed=_pop_optional_int(training_raw, "seed", default=0),
         temperature=temperature,
@@ -651,6 +670,45 @@ def build_acg_config(
         extras=conditioning_raw,
     )
 
+    ibi_config = None
+    if "ibi" in raw or method in {"ib", "ibi"}:
+        ibi_config = IBIConfig(
+            inner_repulsive_force=_pop_optional_float(
+                ibi_raw, "inner_repulsive_force"
+            ),
+            weighted_rms_tolerance=_pop_optional_float(
+                ibi_raw, "weighted_rms_tolerance", default=0.05
+            ),
+            update_rms_tolerance=_pop_optional_float(
+                ibi_raw, "update_rms_tolerance", default=0.02
+            ),
+            consecutive_iterations=_pop_optional_int(
+                ibi_raw, "consecutive_iterations", default=3
+            ),
+            probability_floor=_pop_optional_float(
+                ibi_raw, "probability_floor", default=1.0e-8
+            ),
+            minimum_count=_pop_optional_float(ibi_raw, "minimum_count", default=0.0),
+            smoothing_window=_pop_optional_int(ibi_raw, "smoothing_window", default=0),
+            smoothing_order=_pop_optional_int(ibi_raw, "smoothing_order", default=3),
+            taper_bins=_pop_optional_int(ibi_raw, "taper_bins", default=0),
+            minimum_support_fraction=_pop_optional_float(
+                ibi_raw, "minimum_support_fraction", default=0.0
+            ),
+            maximum_force=_pop_optional_float(ibi_raw, "maximum_force"),
+            legacy_coordinate_pmf=_pop_optional_bool(
+                ibi_raw, "legacy_coordinate_pmf", default=False
+            ),
+            pair_r_min=_pop_optional_float(ibi_raw, "pair_r_min", default=0.0),
+            bond_r_min=_pop_optional_float(ibi_raw, "bond_r_min", default=0.0),
+            r_max=_pop_optional_float(ibi_raw, "r_max", default=10.0),
+            nbins_pair=_pop_optional_int(ibi_raw, "nbins_pair", default=200),
+            nbins_bond=_pop_optional_int(ibi_raw, "nbins_bond", default=200),
+            nbins_angle=_pop_optional_int(ibi_raw, "nbins_angle", default=180),
+            nbins_dihedral=_pop_optional_int(ibi_raw, "nbins_dihedral", default=180),
+            extras=ibi_raw,
+        )
+
     config = ACGConfig(
         path=path,
         system=system,
@@ -661,6 +719,7 @@ def build_acg_config(
         aa_ref=aa_ref,
         vp=types.SimpleNamespace(**vp_raw) if vp_raw else None,
         conditioning=conditioning,
+        ibi=ibi_config,
     )
     _validate_config(config)
     return config
@@ -739,13 +798,11 @@ def _validate_config(config: ACGConfig) -> None:  # noqa: C901
         raise ACGConfigError("training.output_dir is required.")
     if config.training.lr is not None and config.training.lr <= 0:
         raise ACGConfigError("training.lr must be positive.")
-    if config.training.convergence_tol < 0:
-        raise ACGConfigError("training.convergence_tol must be non-negative.")
     if config.training.n_epochs <= 0:
         raise ACGConfigError("training.n_epochs must be positive.")
 
     # temperature / beta for statistical objectives
-    if method in ("rem", "cdrem", "cdfm", "dsm"):
+    if method in ("rem", "cdrem", "cdfm", "dsm", "ib", "ibi"):
         if config.training.temperature is None:
             raise ACGConfigError(
                 "training.temperature (or training.beta) is required for "
@@ -867,7 +924,7 @@ def _validate_config(config: ACGConfig) -> None:  # noqa: C901
             "force-bearing format such as a LAMMPS dump with fx/fy/fz columns."
         )
 
-    if method in ("rem", "cdrem"):
+    if method in ("rem", "cdrem", "ib", "ibi"):
         has_traj = bool(config.aa_ref.trajectory_files)
         has_cache = bool(config.aa_ref.all_atom_data_path)
         if not has_traj and not has_cache:
@@ -885,8 +942,8 @@ def _validate_config(config: ACGConfig) -> None:  # noqa: C901
             stacklevel=2,
         )
 
-    # Sampling — xz simulation required for rem/cdrem only (not cdfm)
-    if method in ("rem", "cdrem"):
+    # Sampling — xz simulation required for rem/cdrem/ibi (not cdfm)
+    if method in ("rem", "cdrem", "ibi"):
         if not config.sampling.input:
             raise ACGConfigError(
                 f"sampling.input is required for method={method!r}."
@@ -999,11 +1056,33 @@ def _validate_config(config: ACGConfig) -> None:  # noqa: C901
             )
         _validate_conditioning_init_config_pool(config)
 
-    # Conditioning forbidden for pure REM/FM
-    if method in ("fm", "rem", "dsm") and config.conditioning.input is not None:
+    # Conditioning forbidden for pure REM/FM and for IB/IBI
+    if method in ("fm", "rem", "dsm", "ib", "ibi") and config.conditioning.input is not None:
         raise ACGConfigError(
             f"[conditioning] section is not used by method={method!r}."
         )
+
+    # IB / IBI
+    if config.ibi is not None and method not in {"ib", "ibi"}:
+        raise ACGConfigError(
+            f"[ibi] section is not used by method={method!r}."
+        )
+    if method in {"ib", "ibi"}:
+        ibi = config.ibi
+        if ibi.r_max <= ibi.pair_r_min:
+            raise ACGConfigError("ibi.r_max must exceed ibi.pair_r_min.")
+        if config.system.cutoff is None or config.system.cutoff < ibi.r_max:
+            raise ACGConfigError(
+                "system.cutoff (the neighbor cutoff) must be set and cover "
+                f"ibi.r_max for method={method!r}."
+            )
+    if method == "ibi":
+        if config.training.lr is None:
+            raise ACGConfigError(
+                "training.lr (the IBI damping factor) is required for method='ibi'."
+            )
+        if config.ibi.consecutive_iterations < 1:
+            raise ACGConfigError("ibi.consecutive_iterations must be positive.")
 
 
 # ─── Text-level parser helpers ────────────────────────────────────────
@@ -1101,7 +1180,7 @@ def _parse_scalar_or_literal(value: str) -> Any:
         if any(ch in text for ch in (".", "e", "E")):
             return float(text)
         return int(text)
-    except Exception:
+    except (ValueError, SyntaxError, TypeError):
         return text
 
 

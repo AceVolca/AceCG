@@ -8,7 +8,6 @@ forcefield via ``REMTrainerAnalytic``.
 from __future__ import annotations
 
 import pickle
-import shutil
 import sys
 from typing import Any, Dict, Optional, Sequence
 
@@ -16,7 +15,6 @@ import numpy as np
 
 from ..configs.models import ACGConfig
 from ..io.logger import get_screen_logger
-from ..schedulers.task_scheduler import TaskSpec
 from ..trainers.analytic.rem import REMTrainerAnalytic
 from .base import _run_workflow_cli
 from .sampling import AAStats, SamplingWorkflow
@@ -63,20 +61,7 @@ class REMWorkflow(SamplingWorkflow):
         constant_aa_stats = aa_data_strategy if isinstance(aa_data_strategy, AAStats) else None
 
         if start_epoch > 0:
-            prev_ff_dir = (
-                self.output_dir / f"iter_{start_epoch - 1:04d}" / "ff"
-            )
-            prev_snapshot = prev_ff_dir / "workflow_checkpoint.pkl"
-            if not prev_snapshot.exists():
-                raise FileNotFoundError(
-                    f"Cannot resume from epoch {start_epoch}: "
-                    f"checkpoint {prev_snapshot} not found."
-                )
-            self._load_workflow_checkpoint(prev_ff_dir)
-            self.trainer = self._build_trainer()
-            logger.info(
-                "Resuming from epoch %d (loaded %s)", start_epoch, prev_snapshot,
-            )
+            self._resume(start_epoch)
 
         for epoch in range(start_epoch, n_epochs):
             iter_dir = self.output_dir / f"iter_{epoch:04d}"
@@ -101,56 +86,19 @@ class REMWorkflow(SamplingWorkflow):
                 n_runs=1,
             )
             plan = state.replica_plans[0]
-            for src in ff_dir.rglob("*"):
-                if not src.is_file() or src.suffix == ".pkl":
-                    continue
-                dst = plan.run_dir / src.relative_to(ff_dir)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+            self._copy_forcefield_bundle_to_run(ff_dir, plan.run_dir)
 
             # ── Phase 3: build task spec ─────────────────────────
-            xz_cpu, xz_min, xz_pref = self._elastic_core_bounds(
-                self.config.sampling.ncores,
-            )
-            trajectory_relpath = str(plan.trajectory_path.relative_to(plan.run_dir))
-            post_spec: Dict[str, Any] = {
-                "work_dir": str(plan.run_dir),
-                "forcefield_path": str(ff_snapshot_path),
-                "topology": str(self._resolve_config_path(cfg.system.topology_file)),
-                "trajectory": str(plan.trajectory_path),
-                "exclude_bonded": cfg.system.exclude_bonded,
-                "exclude_option": cfg.system.exclude_option,
-                "cutoff": cfg.system.cutoff,
-                "steps": [
-                    {
-                        "step_mode": "rem",
-                        "need_hessian": need_hessian,
-                        "output_file": "result.pkl",
-                    }
-                ],
+            step: Dict[str, Any] = {
+                "step_mode": "rem",
+                "need_hessian": need_hessian,
+                "output_file": "result.pkl",
             }
-            self._apply_rem_statistics_options(post_spec["steps"][0])
-            if cfg.system.type_names is not None:
-                post_spec["atom_type_name_aliases"] = cfg.system.type_names
-            if cfg.vp is not None:
-                post_spec["vp_names"] = list(cfg.vp.vp_names)
-            self._apply_sampling_trajectory_format(post_spec, plan)
-            self._apply_post_runtime_options(post_spec)
-            xz_task = TaskSpec(
-                task_class="xz",
-                frame_id=None,
-                run_dir=str(plan.run_dir.resolve()),
-                cpu_cores=xz_cpu,
-                min_cores=xz_min,
-                preferred_cores=xz_pref,
-                sim_input=plan.input_script_path.name,
-                sim_backend=cfg.sampling.sim_backend,
-                sim_var=dict(cfg.sampling.sim_var),
-                post_spec=post_spec,
-                post_exec={"mode": "mpi"},
+            self._apply_rem_statistics_options(step)
+            xz_task = self._build_xz_task(
+                plan,
+                self._sampled_post_spec(plan, ff_snapshot_path, step),
                 archive_trajectory=cfg.sampling.archive_trajectory,
-                trajectory_files=[trajectory_relpath],
-                single_host_only=False,
             )
 
             # ── Phase 4: scheduler execution ─────────────────────
@@ -186,11 +134,12 @@ class REMWorkflow(SamplingWorkflow):
             step_out = self.trainer.step(batch, apply_update=True)
             self.forcefield.update_params(self.trainer.get_params())
             results.append(step_out)
-            logger.info("Epoch %d: grad_norm=%.6g", epoch, float(np.linalg.norm(step_out["grad"])))
+            grad_norm = float(np.linalg.norm(step_out["grad"]))
+            self.scalar_log.add_scalar("REM/grad_norm", grad_norm, epoch)
+            logger.info("Epoch %d: grad_norm=%.6g", epoch, grad_norm)
 
             # ── Phase 6: sampler cleanup ─────────────────────────
             self.sampler.clean_epoch(state)
-            self._snapshot_optimizer(ff_dir)
             self._write_workflow_checkpoint(ff_dir)
             if self._validation_due_after_epoch(epoch):
                 self._run_validation_blocking(
@@ -199,6 +148,7 @@ class REMWorkflow(SamplingWorkflow):
                     scheduler=self.scheduler,
                 )
 
+        self._write_final_forcefield()
         if self._validation_enabled():
             last_epoch = int(n_epochs) - 1
             if last_epoch < 0 or not self._validation_due_after_epoch(last_epoch):

@@ -2,12 +2,10 @@
 from abc import ABC, abstractmethod
 import numpy as np
 import copy
-from typing import Any, List, Optional, Tuple, Dict, NamedTuple
+from typing import Any, List, Optional, Tuple, Dict
 
 from ..potentials.base import IteratePotentials
 from ..topology.forcefield import Forcefield
-from ..topology.types import InteractionKey
-from ..potentials.base import BasePotential
 from ..optimizers.base import BaseOptimizer
 
 class BaseTrainer(ABC):

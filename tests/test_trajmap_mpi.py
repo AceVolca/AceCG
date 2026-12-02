@@ -31,11 +31,13 @@ def _write_inputs(root: Path) -> dict[str, Path]:
     universe.add_TopologyAttr("resname", ["LIP"])
     universe.add_TopologyAttr("resid", [1])
     universe.add_TopologyAttr("mass", [12.0, 1.0, 1.0, 12.0, 1.0, 1.0])
+    # CONECT bonds for unwrap = molecule, whose tree is broadcast with the spec.
+    universe.add_TopologyAttr("bonds", [(0, 1), (0, 2), (0, 3), (3, 4), (3, 5)])
     box = np.array([25.0, 26.0, 27.0, 90.0, 90.0, 90.0])
-    gro = root / "aa.gro"
+    topology = root / "aa.pdb"
     universe.atoms.positions = np.arange(18, dtype=np.float32).reshape(6, 3)
     universe.dimensions = box
-    universe.atoms.write(gro)
+    universe.atoms.write(topology, bonds="all")
     trr = root / "aa.trr"
     with mda.Writer(str(trr), n_atoms=6) as writer:
         for frame in range(6):
@@ -58,7 +60,7 @@ def _write_inputs(root: Path) -> dict[str, Path]:
             sort_keys=False,
         )
     )
-    return {"gro": gro, "trr": trr, "map": mapping}
+    return {"topology": topology, "trr": trr, "map": mapping}
 
 
 def _write_config(root: Path, inputs: dict[str, Path], output_dir: str, frame_ids: str, *, force_map: bool = False, force_fit_ids: str | None = None) -> Path:
@@ -76,7 +78,7 @@ l2_regularization = 1e-8
     config.write_text(
         f"""
 [aa]
-topology = {inputs['gro']}
+topology = {inputs['topology']}
 trajectory_files = {inputs['trr']}
 trajectory_format = TRR
 frame_ids = {frame_ids}
@@ -130,7 +132,7 @@ MPI.COMM_WORLD.Barrier()
 
 
 def test_force_map_config_interpolates_optional_fit_ids(tmp_path):
-    inputs = {name: tmp_path / f"{name}.input" for name in ("gro", "trr", "map")}
+    inputs = {name: tmp_path / f"{name}.input" for name in ("topology", "trr", "map")}
     config = _write_config(
         tmp_path, inputs, "force_config", "[0, 1]",
         force_map=True, force_fit_ids="[1]",

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 
+from AceCG.units import K_B_KCAL_PER_MOL_K as BOLTZMANN_KCAL
+
 TEST_DATA = Path(__file__).resolve().parent / "test_data"
 DOPC_CG6 = TEST_DATA / "dopc_cg6"
 DPPC_AA = TEST_DATA / "dppc_aa"
@@ -28,10 +30,6 @@ DOPC_TYPE_ALIASES = {1: "HG", 2: "MG", 3: "T1", 4: "T2"}
 DOPC_CUTOFF = 25.0
 DOPC_EXCLUDE_BONDED = "100"
 DOPC_EXCLUDE_OPTION = "resid"
-
-# Boltzmann constant in LAMMPS ``real`` units, matching
-# ``AceCG.workflows.sampling._BOLTZMANN_KCAL``.
-BOLTZMANN_KCAL = 0.001987204
 
 
 def beta_at(temperature_kelvin: float) -> float:

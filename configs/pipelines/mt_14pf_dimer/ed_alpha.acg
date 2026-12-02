@@ -1,0 +1,27 @@
+# alpha-tubulin (gdp_g02 + gdp_m02): two aligned monomer ensembles, one mapping.
+[mapping_input]
+topology_files = ["../../../data/mt_14pf_aa/topology/gdp_g02.pdb", "../../../data/mt_14pf_aa/topology/gdp_m02.pdb"]
+trajectory_files = ["../../../data/mt_14pf_aa/trajectories/monomer_aligned/gdp_g02.xtc", "../../../data/mt_14pf_aa/trajectories/monomer_aligned/gdp_m02.xtc"]
+selection = protein and name CA
+representation = trajectory
+already_aligned = true
+ensemble_weighting = equal_trajectory
+item_weighting = ones
+
+[mapping_objective]
+dynamic_weight = 1.0
+geometry_weight = 0.0
+fragment_weight = 0.0
+normalization = weighted_scatter
+
+[mapping_solver]
+method = contiguous
+n_sites = 20
+min_site_size = 1
+
+[mapping_output]
+output_dir = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/mapping/ed/alpha
+site_prefix = EDA_
+coordinate_policy = ones
+force_policy = none
+overwrite = false

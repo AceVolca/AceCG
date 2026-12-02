@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import copy
+import pickle
+
 import numpy as np
 
 from AceCG.potentials.boundary_prior import BoundaryPriorPotential
@@ -72,3 +75,43 @@ def test_boundary_prior_supports_method_style_base_bounds() -> None:
     lb_updated, ub_updated = wrapped.param_bounds
     np.testing.assert_allclose(lb_updated, [0.5, 1.0])
     np.testing.assert_allclose(ub_updated, [5.0, 3.0])
+
+
+def test_boundary_prior_round_trips_through_pickle_deepcopy_and_forcefield_updates() -> None:
+    key = InteractionKey.pair("A", "B")
+    forcefield = Forcefield({key: [BoundaryPriorPotential(_gaussian(), style="pair", lower=1.0)]})
+    r = np.linspace(0.5, 3.5, 13)
+    wrapped = forcefield[key][0]
+    reference_value = wrapped.value(r)
+
+    for clone in (copy.deepcopy(wrapped), pickle.loads(pickle.dumps(wrapped))):
+        assert clone.base is not wrapped.base
+        np.testing.assert_array_equal(clone.value(r), reference_value)
+        clone.set_params(np.array([2.0, 2.5, 0.4]))
+        np.testing.assert_array_equal(clone.base.get_params(), [2.0, 2.5, 0.4])
+        np.testing.assert_array_equal(wrapped.get_params(), [1.0, 2.0, 0.5])
+
+    forcefield.update_params(np.array([1.5, 2.0, 0.5]))
+    np.testing.assert_array_equal(wrapped.base.get_params(), [1.5, 2.0, 0.5])
+    forcefield.param_mask = np.array([True, False, False])
+    np.testing.assert_array_equal(wrapped.base.param_mask, [True, False, False])
+
+
+def test_force_grad_of_a_wrapped_bspline_is_dense_and_masked_below_the_pair_bound():
+    from AceCG.potentials.boundary_prior import BoundaryPriorPotential
+    from AceCG.potentials.bspline import BSplinePotential
+
+    base = BSplinePotential(
+        "A", "A",
+        knots=BSplinePotential.clamped_uniform_knots(2.0, 8.0, 10, 3),
+        coefficients=np.linspace(-1.0, 1.0, 10),
+        degree=3,
+        cutoff=8.0,
+    )
+    prior = BoundaryPriorPotential(base, style="pair", lower=3.0)
+    r = np.linspace(2.0, 8.0, 25)
+    grad = prior.force_grad(r)
+    assert isinstance(grad, np.ndarray) and grad.shape == (25, 10)
+    inside = r >= 3.0
+    np.testing.assert_array_equal(grad[~inside], 0.0)
+    np.testing.assert_array_equal(grad[inside], base.force_grad(r).toarray()[inside])

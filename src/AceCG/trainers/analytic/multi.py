@@ -74,12 +74,6 @@ class MultiTrainerAnalytic(BaseTrainer):
         "combined_hessian": "np.ndarray|None; shape (n_params,n_params); only in mode=='grad'",
     }
 
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with `step` and `return` schema for introspection."""
-        return {"step": cls.STEP_SCHEMA, "return": cls.RETURN_SCHEMA}
-
-
     def __init__(
         self,
         forcefield,
@@ -399,9 +393,10 @@ class MultiTrainerAnalytic(BaseTrainer):
             self.logger.add_scalar("Multi/grad_norm", float(np.linalg.norm(g_total)), step_index)
             self.logger.add_scalar("Multi/update_norm", float(np.linalg.norm(update)), step_index)
             if H_total is not None:
+                # cond is inf for a singular Hessian; only a failed SVD raises.
                 try:
                     self.logger.add_scalar("Multi/hessian_cond", float(np.linalg.cond(H_total)), step_index)
-                except Exception:
+                except np.linalg.LinAlgError:
                     pass
 
         return {

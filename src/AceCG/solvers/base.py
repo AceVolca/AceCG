@@ -23,9 +23,6 @@ class BaseSolver(ABC):
         Optional scalar logger exposing ``add_scalar``.
     """
 
-    BATCH_SCHEMA: Dict[str, Any] = {}
-    RETURN_SCHEMA: Dict[str, Any] = {}
-
     def __init__(self, forcefield: Forcefield, logger=None):
         """Create a solver with its own forcefield copy.
 
@@ -38,14 +35,6 @@ class BaseSolver(ABC):
         """
         self.forcefield = copy.deepcopy(forcefield)
         self.logger = logger
-
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with solver input/output schema descriptions."""
-        return {
-            "batch": dict(cls.BATCH_SCHEMA),
-            "return": dict(cls.RETURN_SCHEMA),
-        }
 
     def get_params(self) -> np.ndarray:
         """Return the current full parameter vector.

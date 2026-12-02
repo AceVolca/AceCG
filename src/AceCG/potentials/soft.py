@@ -105,10 +105,6 @@ class SoftPotential(BasePotential):
         values = np.pi * r * np.sin(np.pi * r / cutoff) / (cutoff ** 2)
         return np.where(r < cutoff, values, 0.0)
 
-    def dA_drc(self, r):
-        """Alias for :meth:`dAdrc`."""
-        return self.dAdrc(r)
-
     def drc_2(self, r):
         """Return ``d2U/dr_c^2`` evaluated at ``r``."""
         r = np.asarray(r, dtype=float)
@@ -120,3 +116,52 @@ class SoftPotential(BasePotential):
             + (np.pi ** 2) * (r ** 2) * np.cos(phase) / (cutoff ** 4)
         )
         return np.where(r < cutoff, values, 0.0)
+
+
+class TruncatedQuadraticPotential(BasePotential):
+    """Repulsive ``A (r_c-r)^2`` wall truncated continuously at ``r_c``.
+
+    The potential is intended for fixed VP pair tables.  It is zero for
+    ``r >= r_c`` and has scalar force ``2 A (r_c-r)`` inside the cutoff.
+    """
+
+    lammps_style = "table"
+
+    def __init__(self, typ1, typ2, A, cutoff):
+        super().__init__()
+        values = np.asarray([A, cutoff], dtype=float)
+        if np.any(~np.isfinite(values)) or values[0] < 0.0 or values[1] <= 0.0:
+            raise ValueError(
+                "truncated quadratic amplitude must be non-negative and cutoff positive"
+            )
+        self.typ1 = typ1
+        self.typ2 = typ2
+        self._params = values
+        self._param_names = ["A", "r_c"]
+        self._dparam_names = []
+        self._d2param_names = []
+
+    @property
+    def cutoff(self) -> float:
+        return float(self._params[1])
+
+    def value(self, r):
+        coordinates = np.asarray(r, dtype=float)
+        amplitude, cutoff = self._params
+        return np.where(
+            coordinates < cutoff,
+            amplitude * np.square(cutoff - coordinates),
+            0.0,
+        )
+
+    def force(self, r):
+        coordinates = np.asarray(r, dtype=float)
+        amplitude, cutoff = self._params
+        return np.where(
+            coordinates < cutoff,
+            2.0 * amplitude * (cutoff - coordinates),
+            0.0,
+        )
+
+    def is_param_linear(self) -> np.ndarray:
+        return np.array([True, False], dtype=bool)

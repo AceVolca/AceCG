@@ -131,20 +131,20 @@ def _fit_ids(selected: Sequence[int], force_cfg: Any) -> Tuple[int, ...]:
 
 
 def _components(n_atoms: int, pairs: np.ndarray) -> np.ndarray:
-    parent = np.arange(n_atoms, dtype=np.int64)
+    """One-hot ``(n_atoms, n_components)`` membership of the constraint-pair graph.
 
-    def root(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = int(parent[index])
-        return index
-    for left, right in np.asarray(pairs, dtype=np.int64).reshape(-1, 2):
-        left, right = root(int(left)), root(int(right))
-        if left != right:
-            parent[max(left, right)] = min(left, right)
-    roots = np.asarray([root(index) for index in range(n_atoms)], dtype=np.int64)
-    _, inverse = np.unique(roots, return_inverse=True)
-    return np.eye(int(inverse.max()) + 1, dtype=np.float64)[inverse]
+    SciPy labels components in order of their smallest atom index.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    edges = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    graph = coo_matrix(
+        (np.ones(edges.shape[0], dtype=np.int8), (edges[:, 0], edges[:, 1])),
+        shape=(n_atoms, n_atoms),
+    )
+    n_components, labels = connected_components(graph, directed=False)
+    return np.eye(n_components, dtype=np.float64)[labels]
 
 
 def _uniform(coordinate: np.ndarray, pairs: np.ndarray) -> np.ndarray:
@@ -310,7 +310,7 @@ def accumulate_force_map_statistics(
                 None if auto else _uniform(item["coordinate"], pairs)
             )
             quadratic_width = width if compression is None else compression.shape[1]
-            payload = {
+            group_stats = {
                 "quadratic": (
                     np.zeros((quadratic_width, quadratic_width), dtype=np.float64)
                     if method == "optimal_linear"
@@ -322,12 +322,12 @@ def accumulate_force_map_statistics(
             }
             if auto:
                 moment_width = width * (width - 1) // 2
-                payload.update({
+                group_stats.update({
                     "count": np.zeros(moment_width, dtype=np.float64),
                     "sum": np.zeros(moment_width, dtype=np.float64),
                     "sum_square": np.zeros(moment_width, dtype=np.float64),
                 })
-            local.append(payload)
+            local.append(group_stats)
     except Exception as exc:
         allocation_error = exc
     raise_if_rank_failed(allocation_error, comm=comm)
@@ -343,7 +343,7 @@ def accumulate_force_map_statistics(
                 if method != "optimal_linear"
                 else np.asarray(frame["forces"], dtype=np.float64).reshape(-1, 3)
             )
-            for item, payload, compression, uniform_map in zip(
+            for item, group_stats, compression, uniform_map in zip(
                 setup["layout"], local, compressions, uniform_maps
             ):
                 if auto:
@@ -360,9 +360,9 @@ def accumulate_force_map_statistics(
                         )
                     upper = np.triu_indices(item["coordinate"].shape[1], k=1)
                     distances = np.linalg.norm(delta[upper], axis=1)
-                    payload["count"] += 1
-                    payload["sum"] += distances
-                    payload["sum_square"] += distances * distances
+                    group_stats["count"] += 1
+                    group_stats["sum"] += distances
+                    group_stats["sum_square"] += distances * distances
                 if values is not None:
                     blocks = values[item["atoms"]]
                     reduced = (
@@ -373,8 +373,8 @@ def accumulate_force_map_statistics(
                         )
                     )
                     rows = np.swapaxes(reduced, 1, 2).reshape(-1, reduced.shape[1])
-                    payload["quadratic"] += rows.T @ rows
-                    payload["vectors"] += int(rows.shape[0])
+                    group_stats["quadratic"] += rows.T @ rows
+                    group_stats["vectors"] += int(rows.shape[0])
                     if not auto:
                         assert uniform_map is not None
                         authored_forces = np.einsum(
@@ -389,10 +389,10 @@ def accumulate_force_map_statistics(
                             blocks,
                             optimize=True,
                         )
-                        payload["authored_force_sq_sum"] += float(
+                        group_stats["authored_force_sq_sum"] += float(
                             np.sum(np.square(authored_forces))
                         )
-                        payload["uniform_force_sq_sum"] += float(
+                        group_stats["uniform_force_sq_sum"] += float(
                             np.sum(np.square(uniform_forces))
                         )
     except Exception as exc:
@@ -407,7 +407,7 @@ def accumulate_force_map_statistics(
             merged = setup
             merged["statistics"] = []
             for index, item in enumerate(setup["layout"]):
-                payload = {
+                group_stats = {
                     "quadratic": (
                         None
                         if method != "optimal_linear"
@@ -419,30 +419,30 @@ def accumulate_force_map_statistics(
                     "uniform_force_sq_sum": 0.0,
                 }
                 if auto:
-                    payload.update({
+                    group_stats.update({
                         "count": np.zeros_like(gathered[0][index]["count"]),
                         "sum": np.zeros_like(gathered[0][index]["sum"]),
                         "sum_square": np.zeros_like(gathered[0][index]["sum_square"]),
                     })
-                for rank_payload in gathered:
-                    incoming = rank_payload[index]
-                    if payload["quadratic"] is not None:
-                        payload["quadratic"] += incoming["quadratic"]
+                for rank_stats in gathered:
+                    incoming = rank_stats[index]
+                    if group_stats["quadratic"] is not None:
+                        group_stats["quadratic"] += incoming["quadratic"]
                     if auto:
-                        payload["count"] += incoming["count"]
-                        payload["sum"] += incoming["sum"]
-                        payload["sum_square"] += incoming["sum_square"]
-                    payload["vectors"] += incoming["vectors"]
-                    payload["authored_force_sq_sum"] += incoming["authored_force_sq_sum"]
-                    payload["uniform_force_sq_sum"] += incoming["uniform_force_sq_sum"]
+                        group_stats["count"] += incoming["count"]
+                        group_stats["sum"] += incoming["sum"]
+                        group_stats["sum_square"] += incoming["sum_square"]
+                    group_stats["vectors"] += incoming["vectors"]
+                    group_stats["authored_force_sq_sum"] += incoming["authored_force_sq_sum"]
+                    group_stats["uniform_force_sq_sum"] += incoming["uniform_force_sq_sum"]
                 if auto:
                     merged["pairs"] = tuple(
-                        _pairs_from_moments(payload, force_cfg.constraint_threshold)
+                        _pairs_from_moments(group_stats, force_cfg.constraint_threshold)
                         if position == index
                         else pair
                         for position, pair in enumerate(merged["pairs"])
                     )
-                merged["statistics"].append(payload)
+                merged["statistics"].append(group_stats)
             if method == "optimal_linear":
                 for item, statistic, pair in zip(merged["layout"], merged["statistics"], merged["pairs"]):
                     compression = _components(item["coordinate"].shape[1], pair)

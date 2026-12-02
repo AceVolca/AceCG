@@ -1,0 +1,79 @@
+[system]
+topology_file = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.data
+pair_style = table
+cutoff = 15.0
+exclude = 100
+type_names = {1: "NC3", 2: "PO4", 3: "GL1", 4: "GL2", 5: "C1", 6: "C2", 7: "C3"}
+
+[training]
+method = fm
+fm_method = solver
+solver_mode = ols
+seed = 24009
+n_epochs = 1
+output_dir = ../../../experiments/prod/dppc_10site_REPLACE/results/fm
+
+[training.fm_specs]
+pair_specs = [
+  {"types": ["NC3", "NC3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "PO4"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "GL1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "GL2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "C1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["NC3", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "PO4"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "GL1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "GL2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "C1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["PO4", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL1", "GL1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL1", "GL2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL1", "C1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL1", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL1", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL2", "GL2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL2", "C1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL2", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["GL2", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C1", "C1"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C1", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C1", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C2", "C2"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C2", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0},
+  {"types": ["C3", "C3"], "n_coeffs": 24, "domain": [2.5, 15.0], "degree": 3, "resolution": 0.05, "max_force": 100.0}
+]
+bond_specs = [
+  {"types": ["NC3", "PO4"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["GL1", "PO4"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["GL1", "GL2"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["C1", "GL1"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["C1", "GL2"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["C1", "C2"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05},
+  {"types": ["C2", "C3"], "n_coeffs": 12, "domain": [1.0, 12.0], "degree": 3, "resolution": 0.05}
+]
+angle_specs = [
+  {"types": ["GL1", "PO4", "NC3"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["GL2", "GL1", "PO4"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["C1", "GL1", "PO4"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["C1", "GL2", "GL1"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["C2", "C1", "GL1"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["C1", "C2", "C3"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5},
+  {"types": ["C2", "C1", "GL2"], "n_coeffs": 24, "domain": [0.0, 180.0], "degree": 3, "resolution": 0.5}
+]
+dihedral_specs = [
+  {"types": ["C1", "GL1", "GL2", "C1"], "n_coeffs": 36, "domain": [-180.0, 180.0], "degree": 3, "boundary_mode": "periodic", "resolution": 0.5},
+  {"types": ["GL2", "GL1", "PO4", "NC3"], "n_coeffs": 36, "domain": [-180.0, 180.0], "degree": 3, "boundary_mode": "periodic", "resolution": 0.5},
+  {"types": ["C2", "C1", "GL1", "GL2"], "n_coeffs": 36, "domain": [-180.0, 180.0], "degree": 3, "boundary_mode": "periodic", "resolution": 0.5},
+  {"types": ["C2", "C1", "GL2", "GL1"], "n_coeffs": 36, "domain": [-180.0, 180.0], "degree": 3, "boundary_mode": "periodic", "resolution": 0.5}
+]
+
+[aa_ref]
+trajectory_files = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.trr
+trajectory_format = TRR
+ref_topo = ../../../experiments/prod/dppc_10site_REPLACE/results/trajmap/cg.data
+ref_type_names = {1: "NC3", 2: "PO4", 3: "GL1", 4: "GL2", 5: "C1", 6: "C2", 7: "C3"}
+skip_frames = 0
+every = 1
+n_frames = 2001

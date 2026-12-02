@@ -29,6 +29,7 @@ from AceCG.topology.types import InteractionKey
 
 
 from real_frames import DPPC_AA, DPPC_MARTINI12, dppc_aa_universe
+from repo_assets import OPENMSCG_SOURCE
 
 # Shipped fixtures (tests/test_data/dppc_aa/, tests/test_data/dppc_martini12/;
 # see their README.md files). These are ours to redistribute and are what the
@@ -41,11 +42,10 @@ MARTINI_ITP = DPPC_MARTINI12 / "martini_v2.0_DPPC_01-alt-opt.itp"
 
 # `DPPC_mapping.txt` belongs to the OpenMSCG example set, not this
 # repository, so it is not this repository's to redistribute; the one test
-# that cross-references it stays skippable on a machine without that
-# third-party install.
-SIX_BEAD_TABLE = Path(
-    "/beagle3/gavoth/weizhixue/programs/OpenMSCG/examples/CGYaml/"
-    "Example1_3-component_membrane/DPPC/DPPC_mapping.txt"
+# that cross-references it reads an OpenMSCG checkout named by
+# OPENMSCG_SOURCE and skips without one.
+SIX_BEAD_TABLE = (
+    OPENMSCG_SOURCE / "examples/CGYaml/Example1_3-component_membrane/DPPC/DPPC_mapping.txt"
 )
 
 # The four DPPC blocks of NVT.gro, measured from the file.
@@ -95,7 +95,7 @@ def test_index_table_rejects_a_dangling_name_or_list():
         parse_bead_table("# only a comment\n")
 
 
-@pytest.mark.skipif(not SIX_BEAD_TABLE.is_file(), reason="OpenMSCG examples not readable")
+@pytest.mark.skipif(not SIX_BEAD_TABLE.is_file(), reason="set OPENMSCG_SOURCE to an OpenMSCG checkout")
 def test_the_real_six_bead_dppc_table_parses_with_two_repeated_beads():
     table = parse_bead_table(SIX_BEAD_TABLE)
     assert [bead for bead, _ in table] == ["PHG", "PMG", "PT1", "PT2", "PT1", "PT2"]
@@ -359,13 +359,10 @@ def test_itp_parser_selects_a_named_moleculetype(tmp_path):
 @pytest.mark.skipif(
     not SIX_BEAD_TABLE.is_file(),
     reason=(
-        "cross-reference against the OpenMSCG example bead table, a "
-        "third-party file this repository may not redistribute, so this "
-        "check runs only where a private copy is readable. map.yaml is a "
-        "shipped fixture (tests/test_data/dppc_martini12/) and no longer "
-        "gates this test. The builder itself is covered unconditionally by "
-        "the Martini-12 tests on the shipped tests/test_data/dppc_aa/ "
-        "fixture."
+        "set OPENMSCG_SOURCE to an OpenMSCG checkout: this cross-references "
+        "the OpenMSCG example bead table, which AceCG does not redistribute; "
+        "the builder itself is covered by the Martini-12 tests on "
+        "tests/test_data/dppc_aa/"
     ),
 )
 def test_six_bead_site_types_reproduce_the_archive_map_yaml():

@@ -56,22 +56,6 @@ def _coerce_term_shape(values: Any, shape: tuple[int, ...], label: str) -> np.nd
     return np.asarray(arr, dtype=np.float64)
 
 
-def _coerce_channel_shape(
-    values: Any,
-    term_shape: tuple[int, ...],
-    n_channels: int,
-    label: str,
-) -> np.ndarray:
-    expected = term_shape + (int(n_channels),)
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.shape != expected:
-        try:
-            arr = np.broadcast_to(arr, expected)
-        except ValueError as exc:
-            raise ValueError(f"{label} returned shape {arr.shape}, expected {expected}") from exc
-    return np.asarray(arr, dtype=np.float64)
-
-
 def _coerce_reduced_channel_shape(
     values: Any,
     sample_shape: tuple[int, ...],

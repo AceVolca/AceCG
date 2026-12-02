@@ -37,14 +37,6 @@ def _make_batch(
     }
 
 
-def test_schema_exposes_batch_and_return_contract():
-    schema = FMMatrixSolver.schema()
-    assert "batch" in schema
-    assert "return" in schema
-    assert "JtJ" in schema["batch"]
-    assert "params" in schema["return"]
-
-
 def test_ols_solves_full_system_and_keeps_original_forcefield_untouched():
     forcefield = _make_forcefield(k=1.0, r0=0.5)
     solver = FMMatrixSolver(forcefield, mode="ols")

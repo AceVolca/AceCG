@@ -232,3 +232,140 @@ def test_frame_geometry_distances_equal_the_minimum_image_distances(frame_index)
         )
         checked += int(a_idx.size)
     assert checked > 10_000
+
+
+def test_many_type_routing_matches_brute_force_orientation_and_empty_keys():
+    """High-key-count routing contract: 12 types, all 78 pair keys.
+
+    Guards the single-pass sorted routing in ``compute_pairs_by_type``
+    against regressions that only appear with many pair keys (the historical
+    per-key masking scaled as O(pairs x keys)). Checks per-key membership
+    against an O(N^2) minimum-image reference, the a-side/b-side orientation
+    for unlike-type keys, and that unknown-type keys stay empty. Pairs within
+    1e-3 of the cutoff are excluded from the comparison because the
+    production search runs in single precision.
+    """
+    import MDAnalysis as mda
+
+    from AceCG.topology.topology_array import collect_topology_arrays
+    from AceCG.topology.types import InteractionKey
+
+    generator = np.random.default_rng(30755)
+    n_atoms = 240
+    names = [f"T{i:02d}" for i in range(12)]
+    type_ids = generator.integers(0, len(names), size=n_atoms)
+    universe = mda.Universe.empty(
+        n_atoms,
+        n_residues=n_atoms,
+        atom_resindex=np.arange(n_atoms),
+        trajectory=True,
+    )
+    universe.add_TopologyAttr("types", [str(i + 1) for i in type_ids])
+    universe.add_TopologyAttr("resids", np.arange(1, n_atoms + 1))
+    universe.add_TopologyAttr("masses", np.ones(n_atoms))
+    universe.add_TopologyAttr("charges", np.zeros(n_atoms))
+    box = np.array([40.0, 40.0, 40.0, 90.0, 90.0, 90.0], dtype=np.float64)
+    positions = generator.uniform(0.0, 40.0, size=(n_atoms, 3)).astype(np.float32)
+    universe.atoms.positions = positions
+    universe.dimensions = box
+    topology = collect_topology_arrays(
+        universe,
+        exclude_bonded="111",
+        exclude_option="none",
+        atom_type_name_aliases={i + 1: name for i, name in enumerate(names)},
+    )
+
+    keys = [
+        InteractionKey.pair(a, b)
+        for i, a in enumerate(names)
+        for b in names[i:]
+    ]
+    missing = InteractionKey.pair("ZZ", "ZZ")
+    keys.append(missing)
+    cutoff = 9.0
+    routed = compute_pairs_by_type(
+        positions,
+        box.astype(np.float32),
+        keys,
+        cutoff,
+        topology,
+        exclude_option="none",
+    )
+    assert routed[missing][0].size == 0
+
+    lengths = box[:3]
+    rows, cols = np.triu_indices(n_atoms, k=1)
+    delta = positions[cols].astype(np.float64) - positions[rows].astype(np.float64)
+    delta -= lengths * np.round(delta / lengths)
+    distances = np.sqrt(np.einsum("ij,ij->i", delta, delta))
+    name_of = np.asarray([names[i] for i in type_ids], dtype=object)
+    required = {key: set() for key in keys}
+    allowed = {key: set() for key in keys}
+    margin = 1.0e-3
+    for a, b, dist in zip(rows.tolist(), cols.tolist(), distances.tolist()):
+        if dist > cutoff + margin:
+            continue
+        key = InteractionKey.pair(str(name_of[a]), str(name_of[b]))
+        allowed[key].add((a, b))
+        if dist <= cutoff - margin:
+            required[key].add((a, b))
+
+    checked_pairs = 0
+    for key in keys:
+        a_idx, b_idx = routed[key]
+        got = {
+            (min(int(x), int(y)), max(int(x), int(y)))
+            for x, y in zip(a_idx, b_idx)
+        }
+        assert required[key] <= got <= allowed[key], key
+        if key.types[0] != key.types[1]:
+            assert all(str(name_of[int(x)]) == key.types[0] for x in a_idx)
+            assert all(str(name_of[int(y)]) == key.types[1] for y in b_idx)
+        checked_pairs += len(got)
+    assert checked_pairs > 1_000
+
+
+@pytest.mark.parametrize("exclude_option", ["resid", "molid", "none"])
+def test_exclusion_mask_equals_isin_over_encoded_pairs(exclude_option):
+    """The gap-prefiltered membership equals ``np.isin(_encode_pairs(...))``.
+
+    Both the cached ``excluded_nb`` path (matching mode) and the per-call
+    bonded path (mode differs from the cached one) are compared on every
+    candidate pair of the real frames, in both row orientations, plus random
+    far-apart pairs that the index-gap prefilter must reject.
+    """
+    from AceCG.topology.neighbor import _build_exclusion_mask
+    from AceCG.topology.topology_array import _encode_pairs
+
+    topology = dopc_topology_arrays()
+    n_atoms = topology.n_atoms
+    generator = np.random.default_rng(29276)
+    rows, cols = np.triu_indices(n_atoms, k=1)
+    pairs = np.column_stack((rows, cols)).astype(np.int32)
+    pairs = np.concatenate(
+        (pairs, pairs[:, ::-1], generator.integers(0, n_atoms, size=(5000, 2)).astype(np.int32))
+    )
+    mask = _build_exclusion_mask(topology, pairs, exclude_option)
+
+    bonded = np.unique(
+        np.concatenate(
+            [
+                _encode_pairs(arr, n_atoms)
+                for arr in (topology.exclude_12, topology.exclude_13, topology.exclude_14)
+                if arr.size
+            ]
+        )
+    )
+    encoded = _encode_pairs(pairs, n_atoms)
+    if exclude_option == topology.excluded_nb_mode:
+        expected = np.isin(encoded, topology.excluded_nb)
+    else:
+        expected = np.isin(encoded, bonded)
+        if exclude_option == "resid":
+            labels = np.asarray(topology.resids)[np.asarray(topology.atom_resindex)]
+            expected |= labels[pairs[:, 0]] == labels[pairs[:, 1]]
+        elif exclude_option == "molid":
+            labels = np.asarray(topology.molnums)
+            expected |= labels[pairs[:, 0]] == labels[pairs[:, 1]]
+    np.testing.assert_array_equal(mask, expected)
+    assert np.any(mask)

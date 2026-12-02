@@ -1,0 +1,32 @@
+# The fitted AA tubulin dimer (beta + GDP, alpha + GTP-Mg) mapped to 40 CG sites.
+# The trajectory is already whole and rotated onto its average structure, so
+# its box is stale: no periodic imaging (unwrap = none).
+[aa]
+topology = ../../../data/mt_14pf_aa/trajectories/dimer/GDP_1dimer_md_avgfit_topo.pdb
+trajectory_files = ../../../data/mt_14pf_aa/trajectories/dimer/GDP_1dimer_md_avgfit_traj.xtc
+trajectory_format = XTC
+skip_frames = 0
+every = 1
+n_frames = 0
+include_forces = false
+include_velocities = false
+
+[mapping]
+map_file = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/mapping/kmc/dimer/mapping.yaml
+index_base = 0
+mol_reference = first
+resname = CG
+use_topology_masses = true
+
+[trajmap]
+output_dir = ../../../experiments/prod/mt_14pf_dimer_REPLACE/results/cg_dimer/kmc
+trajectory_name = dimer_40site.xtc
+topology_name = dimer_40site.data
+write_gro = true
+unwrap = none
+wrap = false
+triclinic = exact
+precision = float64
+merge_segments = true
+keep_segments = false
+overwrite = false

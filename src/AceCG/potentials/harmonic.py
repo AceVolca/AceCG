@@ -162,3 +162,45 @@ class HarmonicPotential(BasePotential):
         out[:, 0] = -s * (delta ** 2)
         out[:, 1] = 2.0 * k * s * delta
         return out
+
+
+class AsymmetricHarmonicPotential(BasePotential):
+    """Piecewise harmonic potential with independent inner/outer stiffness.
+
+    ``U(r) = k_inner (r-r0)^2`` below ``r0`` and
+    ``U(r) = k_outer (r-r0)^2`` at and above ``r0``.  The value and force
+    are continuous at ``r0``.  This compact potential is used for fixed VP
+    geometry terms that are exported as LAMMPS tables; it is not a trainable
+    FM/REM model.
+    """
+
+    lammps_style = "table"
+
+    def __init__(self, typ1, typ2, k_inner, k_outer, r0):
+        super().__init__(bonded=True)
+        values = np.asarray([k_inner, k_outer, r0], dtype=float)
+        if np.any(~np.isfinite(values)):
+            raise ValueError("asymmetric harmonic parameters must be finite")
+        if values[0] < 0.0 or values[1] < 0.0:
+            raise ValueError("asymmetric harmonic stiffnesses must be non-negative")
+        self.typ1 = typ1
+        self.typ2 = typ2
+        self._params = values
+        self._param_names = ["k_inner", "k_outer", "r0"]
+        self._dparam_names = []
+        self._d2param_names = []
+
+    def value(self, r):
+        coordinates = np.asarray(r, dtype=float)
+        k_inner, k_outer, r0 = self._params
+        stiffness = np.where(coordinates < r0, k_inner, k_outer)
+        return stiffness * np.square(coordinates - r0)
+
+    def force(self, r):
+        coordinates = np.asarray(r, dtype=float)
+        k_inner, k_outer, r0 = self._params
+        stiffness = np.where(coordinates < r0, k_inner, k_outer)
+        return -2.0 * stiffness * (coordinates - r0)
+
+    def is_param_linear(self) -> np.ndarray:
+        return np.array([True, True, False], dtype=bool)

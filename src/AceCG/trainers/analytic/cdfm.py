@@ -108,11 +108,6 @@ class CDFMTrainerAnalytic(BaseTrainer):
         "meta": "dict; diagnostics (mode, step_index, grad norms, rmse, clipping)",
     }
 
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return human-readable batch and return schemas for CDFM."""
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
-
     def get_offsets(self) -> List[slice]:
         """Return global parameter slices for each forcefield interaction.
 

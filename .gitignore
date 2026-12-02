@@ -23,3 +23,7 @@ dist/
 .venv/
 venv/
 env/
+
+# Pipeline source data and run outputs (see configs/pipelines/README.md)
+data/
+experiments/

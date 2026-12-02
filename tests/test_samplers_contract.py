@@ -17,6 +17,7 @@ class _FakeScriptInfo:
     init_data_path: Path
     trajectory_path: Path
     checkpoint_path: Path | None
+    trajectory_format: str | None = None
 
 
 def _patch_sampler_runtime(monkeypatch, script_info: _FakeScriptInfo) -> None:

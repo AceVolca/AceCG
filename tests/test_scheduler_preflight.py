@@ -8,6 +8,7 @@ import pytest
 
 import AceCG
 import AceCG.schedulers
+from AceCG.schedulers import profiler
 from AceCG.schedulers.profiler import (
     _compute_rank_candidates,
     _parse_total_steps,
@@ -70,6 +71,8 @@ def test_preflight_benchmark_selects_best_makespan(monkeypatch, tmp_path):
         )
         return SimpleNamespace(returncode=0, stderr=b"")
 
+    # The generic launcher puts the rank count at argv[2] ("mpirun -np N ...").
+    monkeypatch.setattr(profiler, "detect_mpi_family", lambda path: "unknown")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     result = preflight_benchmark(

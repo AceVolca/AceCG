@@ -28,14 +28,19 @@ def grow_vp_trajectory(
     reference_topology: Path,
     comm: Optional[Any],
 ) -> Dict[str, Any]:
-    """Grow selected source frames and publish one complete VP output set."""
+    """Grow selected source frames and publish one complete VP output set.
+
+    Failure contract (developer guide 04/09): a root-only stage captures its
+    ``(value, error)`` outcome so every rank still reaches the broadcast that
+    re-raises it; rank-local work reaches error consensus before the gather.
+    The ``except Exception`` clauses below are those captures, not handlers.
+    """
     rank = 0 if comm is None else int(comm.Get_rank())
     size = 1 if comm is None else int(comm.Get_size())
     total_start = time.monotonic()
     output_dir = output_dir.resolve()
 
-    template_payload = None
-    template_error: Optional[Exception] = None
+    template_outcome = None
     if rank == 0:
         try:
             started = time.monotonic()
@@ -48,13 +53,10 @@ def grow_vp_trajectory(
                 config.vp,
                 type_aliases=config.aa_ref.ref_topo_type_names,
             ).template
-            template_payload = (template, time.monotonic() - started)
+            template_outcome = ((template, time.monotonic() - started), None)
         except Exception as exc:
-            template_error = exc
-    template, template_elapsed = broadcast_root_outcome(
-        (template_payload, template_error) if rank == 0 else None,
-        comm=comm,
-    )
+            template_outcome = (None, exc)
+    template, template_elapsed = broadcast_root_outcome(template_outcome, comm=comm)
 
     scan_started = time.monotonic()
     plan = reader.scan(
@@ -94,8 +96,7 @@ def grow_vp_trajectory(
     final_targets = [(output_dir / path).resolve() for path in relative_targets]
     staging_dir = (output_dir / ".vp-growth-stage").resolve()
 
-    preflight_error: Optional[Exception] = None
-    staging_created = False
+    preflight_outcome = None
     if rank == 0:
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -147,26 +148,22 @@ def grow_vp_trajectory(
                         f"{existing} already exists. Set [vp] overwrite = true to replace it."
                     )
             staging_dir.mkdir()
-            staging_created = True
-            for relative in relative_targets:
-                (staging_dir / relative).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                for relative in relative_targets:
+                    (staging_dir / relative).parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                # A half-built staging dir would block every rerun.
+                shutil.rmtree(staging_dir)
+                raise
+            preflight_outcome = (staging_dir, None)
         except Exception as exc:
-            if staging_created and staging_dir.exists():
-                try:
-                    shutil.rmtree(staging_dir)
-                except Exception as cleanup_exc:
-                    exc = cleanup_exc
-            preflight_error = exc
-    staging_dir = broadcast_root_outcome(
-        (staging_dir, preflight_error) if rank == 0 else None,
-        comm=comm,
-    )
+            preflight_outcome = (None, exc)
+    staging_dir = broadcast_root_outcome(preflight_outcome, comm=comm)
 
     result: Optional[Dict[str, Any]] = None
     terminal_error: Optional[Exception] = None
     try:
-        schema_elapsed = 0.0
-        schema_error: Optional[Exception] = None
+        schema_outcome = None
         if rank == 0:
             try:
                 started = time.monotonic()
@@ -191,13 +188,10 @@ def grow_vp_trajectory(
                     table_rmax=config.run.table_rmax,
                     include_name=config.run.latent_settings_name,
                 )
-                schema_elapsed = time.monotonic() - started
+                schema_outcome = (time.monotonic() - started, None)
             except Exception as exc:
-                schema_error = exc
-        schema_elapsed = broadcast_root_outcome(
-            (schema_elapsed, schema_error) if rank == 0 else None,
-            comm=comm,
-        )
+                schema_outcome = (None, exc)
+        schema_elapsed = broadcast_root_outcome(schema_outcome, comm=comm)
 
         local_count, local_offset, local_ids = reader.local_slice()
         local_records = []
@@ -278,7 +272,7 @@ def grow_vp_trajectory(
         grow_elapsed = time.monotonic() - grow_started
         raise_if_rank_failed(local_error, comm=comm)
 
-        local_payload = {
+        rank_summary = {
             "rank": rank,
             "selected_offset": int(local_offset),
             "selected_count": int(local_count),
@@ -289,197 +283,194 @@ def grow_vp_trajectory(
             "scan_elapsed_sec": scan_elapsed,
             "grow_elapsed_sec": grow_elapsed,
         }
-        gathered = [local_payload] if comm is None else comm.gather(local_payload, root=0)
+        gathered = [rank_summary] if comm is None else comm.gather(rank_summary, root=0)
 
-        final_error: Optional[Exception] = None
         if rank == 0:
-            try:
-                ordered_records = []
-                for expected_rank in range(size):
-                    expected_count, expected_offset, expected_ids = reader.local_slice(
-                        expected_rank
+            ordered_records = []
+            for expected_rank in range(size):
+                expected_count, expected_offset, expected_ids = reader.local_slice(
+                    expected_rank
+                )
+                item = gathered[expected_rank]
+                if (
+                    int(item["rank"]) != expected_rank
+                    or int(item["selected_offset"]) != expected_offset
+                    or int(item["selected_count"]) != expected_count
+                    or [int(value) for value in item["source_frame_ids"]]
+                    != [int(value) for value in expected_ids]
+                ):
+                    raise RuntimeError(
+                        "VP rank slices did not cover the selected plan exactly."
                     )
-                    item = gathered[expected_rank]
-                    if (
-                        int(item["rank"]) != expected_rank
-                        or int(item["selected_offset"]) != expected_offset
-                        or int(item["selected_count"]) != expected_count
-                        or [int(value) for value in item["source_frame_ids"]]
-                        != [int(value) for value in expected_ids]
+                records = list(item["records"])
+                expected_written = [
+                    int(source_frame_id)
+                    for selection_index, source_frame_id in zip(
+                        range(expected_offset, expected_offset + expected_count),
+                        expected_ids,
+                    )
+                    if first_occurrence[int(source_frame_id)] == selection_index
+                ]
+                if (
+                    len(records) != expected_count
+                    or [int(value) for value in item["written_source_frame_ids"]]
+                    != expected_written
+                ):
+                    raise RuntimeError(
+                        f"rank {expected_rank} returned wrong VP occurrence/writer counts."
+                    )
+                ordered_records.extend(records)
+            expected_records = [
+                {
+                    "selection_index": index,
+                    "source_frame_id": source_frame_id,
+                    "orientation_seed": config.run.orientation_seed_base
+                    + source_frame_id,
+                    "data": str(output_dir / f"frame_{source_frame_id:06d}.data"),
+                    "forces": (
+                        str(
+                            output_dir
+                            / f"frame_{source_frame_id:06d}.forces.npy"
+                        )
+                        if config.aa_ref.include_forces
+                        else None
+                    ),
+                }
+                for index, source_frame_id in enumerate(selected_ids)
+            ]
+            if ordered_records != expected_records:
+                raise RuntimeError(
+                    "VP occurrence records do not match the selected plan."
+                )
+
+            rank_slices = [
+                {key: value for key, value in item.items() if key != "records"}
+                for item in gathered
+            ]
+            timing = {
+                "mpi": {
+                    "enabled": comm is not None,
+                    "size": size,
+                    "universe_strategy": reader.strategy,
+                    "rank_slices": rank_slices,
+                },
+                "phase_seconds": {
+                    "template_build": float(template_elapsed),
+                    "trajectory_scan": max(
+                        float(item["scan_elapsed_sec"]) for item in gathered
+                    ),
+                    "schema_write": float(schema_elapsed),
+                    "frame_growth_wall": max(
+                        float(item["grow_elapsed_sec"]) for item in gathered
+                    ),
+                    "total": time.monotonic() - total_start,
+                },
+                "frames": {
+                    "selected_occurrences": len(selected_ids),
+                    "unique_source_frames": len(unique_ids),
+                },
+            }
+            timing_staged = staging_dir / "timing.json"
+            timing_staged.write_text(json.dumps(timing, indent=2))
+            manifest = {
+                "source": {
+                    "trajectory_files": list(reader.trajectory_files),
+                    "trajectory_format": reader.trajectory_format,
+                    "segment_frame_counts": [
+                        int(value) for value in plan.segment_frame_counts
+                    ],
+                    "selected_global_ids": selected_ids,
+                },
+                "mpi": {
+                    "enabled": comm is not None,
+                    "size": size,
+                    "universe_strategy": reader.strategy,
+                    "rank_slices": rank_slices,
+                },
+                "topology": {
+                    "n_atoms": int(template.n_atoms),
+                    "n_real": int(template.n_real),
+                    "n_vp": int(template.n_vp),
+                    "atomtype_order": config.vp.atomtype_order,
+                },
+                "occurrences": ordered_records,
+                "inventory": [str(path) for path in final_targets],
+                "timing": str(output_dir / "timing.json"),
+            }
+            manifest_staged = staging_dir / "manifest.json"
+            manifest_staged.write_text(json.dumps(manifest, indent=2))
+
+            missing = [
+                str(relative)
+                for relative in relative_targets
+                if not (staging_dir / relative).is_file()
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"VP staging is missing enumerated output(s): {missing}"
+                )
+            for source_frame_id in unique_ids:
+                data_path = staging_dir / f"frame_{source_frame_id:06d}.data"
+                if data_path.stat().st_size == 0:
+                    raise RuntimeError(f"VP DATA output is empty: {data_path}")
+                if config.aa_ref.include_forces:
+                    forces = np.load(
+                        staging_dir / f"frame_{source_frame_id:06d}.forces.npy"
+                    )
+                    if forces.dtype != np.float32 or forces.shape != (
+                        template.n_real,
+                        3,
                     ):
                         raise RuntimeError(
-                            "VP rank slices did not cover the selected plan exactly."
+                            f"VP force output for frame {source_frame_id} has "
+                            f"dtype/shape {forces.dtype}/{forces.shape}."
                         )
-                    records = list(item["records"])
-                    expected_written = [
-                        int(source_frame_id)
-                        for selection_index, source_frame_id in zip(
-                            range(expected_offset, expected_offset + expected_count),
-                            expected_ids,
-                        )
-                        if first_occurrence[int(source_frame_id)] == selection_index
-                    ]
-                    if (
-                        len(records) != expected_count
-                        or [int(value) for value in item["written_source_frame_ids"]]
-                        != expected_written
-                    ):
-                        raise RuntimeError(
-                            f"rank {expected_rank} returned wrong VP occurrence/writer counts."
-                        )
-                    ordered_records.extend(records)
-                expected_records = [
-                    {
-                        "selection_index": index,
-                        "source_frame_id": source_frame_id,
-                        "orientation_seed": config.run.orientation_seed_base
-                        + source_frame_id,
-                        "data": str(output_dir / f"frame_{source_frame_id:06d}.data"),
-                        "forces": (
-                            str(
-                                output_dir
-                                / f"frame_{source_frame_id:06d}.forces.npy"
-                            )
-                            if config.aa_ref.include_forces
-                            else None
-                        ),
-                    }
-                    for index, source_frame_id in enumerate(selected_ids)
-                ]
-                if ordered_records != expected_records:
-                    raise RuntimeError(
-                        "VP occurrence records do not match the selected plan."
-                    )
+            json.loads(timing_staged.read_text())
+            json.loads(manifest_staged.read_text())
 
-                rank_slices = [
-                    {key: value for key, value in item.items() if key != "records"}
-                    for item in gathered
-                ]
-                timing_payload = {
-                    "mpi": {
-                        "enabled": comm is not None,
-                        "size": size,
-                        "universe_strategy": reader.strategy,
-                        "rank_slices": rank_slices,
-                    },
-                    "phase_seconds": {
-                        "template_build": float(template_elapsed),
-                        "trajectory_scan": max(
-                            float(item["scan_elapsed_sec"]) for item in gathered
-                        ),
-                        "schema_write": float(schema_elapsed),
-                        "frame_growth_wall": max(
-                            float(item["grow_elapsed_sec"]) for item in gathered
-                        ),
-                        "total": time.monotonic() - total_start,
-                    },
-                    "frames": {
-                        "selected_occurrences": len(selected_ids),
-                        "unique_source_frames": len(unique_ids),
-                    },
-                }
-                timing_staged = staging_dir / "timing.json"
-                timing_staged.write_text(json.dumps(timing_payload, indent=2))
-                manifest_payload = {
-                    "source": {
-                        "trajectory_files": list(reader.trajectory_files),
-                        "trajectory_format": reader.trajectory_format,
-                        "segment_frame_counts": [
-                            int(value) for value in plan.segment_frame_counts
-                        ],
-                        "selected_global_ids": selected_ids,
-                    },
-                    "mpi": {
-                        "enabled": comm is not None,
-                        "size": size,
-                        "universe_strategy": reader.strategy,
-                        "rank_slices": rank_slices,
-                    },
-                    "topology": {
-                        "n_atoms": int(template.n_atoms),
-                        "n_real": int(template.n_real),
-                        "n_vp": int(template.n_vp),
-                        "atomtype_order": config.vp.atomtype_order,
-                    },
-                    "occurrences": ordered_records,
-                    "inventory": [str(path) for path in final_targets],
-                    "timing": str(output_dir / "timing.json"),
-                }
-                manifest_staged = staging_dir / "manifest.json"
-                manifest_staged.write_text(json.dumps(manifest_payload, indent=2))
-
-                missing = [
-                    str(relative)
-                    for relative in relative_targets
-                    if not (staging_dir / relative).is_file()
-                ]
-                if missing:
-                    raise RuntimeError(
-                        f"VP staging is missing enumerated output(s): {missing}"
-                    )
-                for source_frame_id in unique_ids:
-                    data_path = staging_dir / f"frame_{source_frame_id:06d}.data"
-                    if data_path.stat().st_size == 0:
-                        raise RuntimeError(f"VP DATA output is empty: {data_path}")
-                    if config.aa_ref.include_forces:
-                        forces = np.load(
-                            staging_dir / f"frame_{source_frame_id:06d}.forces.npy"
-                        )
-                        if forces.dtype != np.float32 or forces.shape != (
-                            template.n_real,
-                            3,
-                        ):
-                            raise RuntimeError(
-                                f"VP force output for frame {source_frame_id} has "
-                                f"dtype/shape {forces.dtype}/{forces.shape}."
-                            )
-                json.loads(timing_staged.read_text())
-                json.loads(manifest_staged.read_text())
-
-                manifest_final = output_dir / "manifest.json"
-                if manifest_final.exists():
-                    if manifest_final.is_dir():
-                        shutil.rmtree(manifest_final)
+            manifest_final = output_dir / "manifest.json"
+            if manifest_final.exists():
+                if manifest_final.is_dir():
+                    shutil.rmtree(manifest_final)
+                else:
+                    manifest_final.unlink()
+            for relative, final_target in zip(relative_targets, final_targets):
+                if relative == Path("manifest.json"):
+                    continue
+                staged_target = staging_dir / relative
+                if final_target.exists():
+                    if final_target.is_dir():
+                        shutil.rmtree(final_target)
                     else:
-                        manifest_final.unlink()
-                for relative, final_target in zip(relative_targets, final_targets):
-                    if relative == Path("manifest.json"):
-                        continue
-                    staged_target = staging_dir / relative
-                    if final_target.exists():
-                        if final_target.is_dir():
-                            shutil.rmtree(final_target)
-                        else:
-                            final_target.unlink()
-                    final_target.parent.mkdir(parents=True, exist_ok=True)
-                    staged_target.replace(final_target)
-                manifest_staged.replace(manifest_final)
-                result = {
-                    "output_dir": output_dir,
-                    "topology_path": output_dir / "vp_topology.data",
-                    "latent_settings_path": (
-                        output_dir / config.run.latent_settings_name
-                    ).resolve(),
-                    "timing_path": output_dir / "timing.json",
-                    "manifest_path": manifest_final,
-                    "n_selected": len(selected_ids),
-                    "n_unique": len(unique_ids),
-                }
-            except Exception as exc:
-                final_error = exc
-        if rank == 0 and final_error is not None:
-            terminal_error = final_error
+                        final_target.unlink()
+                final_target.parent.mkdir(parents=True, exist_ok=True)
+                staged_target.replace(final_target)
+            manifest_staged.replace(manifest_final)
+            result = {
+                "output_dir": output_dir,
+                "topology_path": output_dir / "vp_topology.data",
+                "latent_settings_path": (
+                    output_dir / config.run.latent_settings_name
+                ).resolve(),
+                "timing_path": output_dir / "timing.json",
+                "manifest_path": manifest_final,
+                "n_selected": len(selected_ids),
+                "n_unique": len(unique_ids),
+            }
     except Exception as exc:
+        # Collective failures raise identically on every rank; a root-only
+        # publication failure must still reach the outcome broadcast below.
         terminal_error = exc
 
     if rank == 0 and staging_dir.exists():
         try:
             shutil.rmtree(staging_dir)
-        except Exception as exc:
+        except OSError as cleanup_error:
             if terminal_error is None:
-                terminal_error = exc
-    result = broadcast_root_outcome(
+                terminal_error = cleanup_error
+            else:
+                terminal_error.add_note(f"Failed to remove VP staging {staging_dir}: {cleanup_error}")
+    return broadcast_root_outcome(
         (result, terminal_error) if rank == 0 else None,
         comm=comm,
     )
-    return result

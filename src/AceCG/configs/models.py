@@ -124,7 +124,6 @@ class SystemConfig:
     forcefield_mask: Optional[ForcefieldMaskSpec] = None
     forcefield_bounds_path: Optional[str] = None
     forcefield_bounds: Optional[ForcefieldBoundsSpec] = None
-    forcefield_format: Optional[str] = None
     pair_style: Optional[str] = None
     cutoff: Optional[float] = None
     exclude: Optional[str] = None
@@ -150,7 +149,6 @@ class TrainingConfig:
     lr: Optional[float] = None
     n_epochs: int = 1
     start_epoch: int = 0
-    convergence_tol: float = 0.0
     output_dir: Optional[str] = None
     seed: int = 0
     temperature: Optional[float] = None
@@ -288,6 +286,47 @@ class ConditioningConfig:
     extras: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class IBIConfig:
+    """Inverse-Boltzmann / IBI method configuration.
+
+    Everything shared with the other training methods lives in the ordinary
+    sections: the initial forcefield and its force basis in ``[system]``
+    (``forcefield_path``, ``table_fit = bspline``), temperature, learning rate
+    (the IBI damping), and epochs in ``[training]``, the target trajectories or
+    cached target distributions (``all_atom_data_path``) in ``[aa_ref]``, and
+    the sampling simulation in ``[sampling]`` / ``[scheduler]``. This section
+    holds only what is specific to distribution matching.
+    """
+
+    # Inverse-Boltzmann fit: constant repulsive force inside the pair core,
+    # force clipping, and the OpenMSCG coordinate-PDF (no Jacobian) convention.
+    inner_repulsive_force: Optional[float] = None
+    maximum_force: Optional[float] = None
+    legacy_coordinate_pmf: bool = False
+    # Log-density / log-ratio regularization shared by IB and IBI.
+    probability_floor: float = 1.0e-8
+    minimum_count: float = 0.0
+    smoothing_window: int = 0
+    smoothing_order: int = 3
+    # IBI update shaping.
+    taper_bins: int = 0
+    minimum_support_fraction: float = 0.0
+    # IBI convergence gates.
+    weighted_rms_tolerance: float = 0.05
+    update_rms_tolerance: float = 0.02
+    consecutive_iterations: int = 3
+    # Distribution histograms (angles and dihedrals in degrees).
+    pair_r_min: float = 0.0
+    bond_r_min: float = 0.0
+    r_max: float = 10.0
+    nbins_pair: int = 200
+    nbins_bond: int = 200
+    nbins_angle: int = 180
+    nbins_dihedral: int = 180
+    extras: Dict[str, Any] = field(default_factory=dict)
+
+
 # ─── Top-level config ─────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -302,3 +341,4 @@ class ACGConfig:
     aa_ref: AARefConfig = field(default_factory=AARefConfig)
     vp: Optional[VPConfig] = None
     conditioning: ConditioningConfig = field(default_factory=ConditioningConfig)
+    ibi: Optional[IBIConfig] = None

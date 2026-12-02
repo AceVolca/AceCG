@@ -142,3 +142,70 @@ def parse_bool_token(token: Any, default: Optional[bool] = None) -> Optional[boo
     if lowered in _FALSE_TOKENS:
         return False
     return default
+
+
+def optional_str(value: Any) -> Optional[str]:
+    """Return ``None`` for a missing or blank config value, else the stripped string."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def optional_int(value: Any) -> Optional[int]:
+    """Return ``None`` for blank config values, else the integer."""
+    return None if value in (None, "") else int(value)
+
+
+def config_tuple(value: Any) -> Tuple[Any, ...]:
+    """Return a scalar-or-list config value as a tuple; blank values give ``()``."""
+    if value in (None, ""):
+        return ()
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return (value,)
+
+
+def config_bool(value: Any, label: str) -> bool:
+    """Return a boolean config value spelled ``true/false``, ``yes/no``, ``on/off``, or ``1/0``."""
+    if isinstance(value, bool):
+        return value
+    parsed = parse_bool_token(value) if isinstance(value, (str, int)) else None
+    if parsed is None:
+        raise ValueError(f"{label} must be a boolean; got {value!r}.")
+    return parsed
+
+
+def config_paths(value: Any, label: str) -> Tuple[str, ...]:
+    """Return a path or list of paths as stripped strings; a missing or blank value gives ``()``."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = value.strip()
+        return (text,) if text else ()
+    if isinstance(value, (list, tuple)):
+        return tuple(str(item).strip() for item in value)
+    raise ValueError(f"{label} must be a path or a list of paths; got {type(value).__name__}.")
+
+
+def parse_frame_ids(value: Any, label: str) -> Optional[Tuple[int, ...]]:
+    """Parse a frame selection: ``None``/``"all"``, an int, a list, or an inclusive ``"lo-hi"``.
+
+    ``None`` means "no explicit selection" (the caller's frame window applies).
+    """
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return (int(value),)
+    if isinstance(value, (list, tuple)):
+        return tuple(int(item) for item in value)
+    text = str(value).strip()
+    if not text or text.lower() == "all":
+        return None
+    if "-" in text and "," not in text and not text.startswith("["):
+        lo_text, hi_text = text.split("-", 1)
+        lo, hi = int(lo_text), int(hi_text)
+        if hi < lo:
+            raise ValueError(f"{label} range needs lo <= hi, got {text!r}.")
+        return tuple(range(lo, hi + 1))
+    raise ValueError(f"{label} is not an integer list: {text!r}.")

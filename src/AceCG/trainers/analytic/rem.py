@@ -58,6 +58,52 @@ except ImportError:  # Python < 3.11
 from ..base import BaseTrainer
 
 
+def _load_array_file(path: Path, *, preferred_keys: Sequence[str]) -> np.ndarray:
+    """Load a single array from .npy/.npz, using preferred keys for .npz files."""
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        return np.load(path, allow_pickle=False)
+    if suffix == ".npz":
+        with np.load(path, allow_pickle=False) as archive:
+            files = list(archive.files)
+            for key in preferred_keys:
+                if key in files:
+                    return archive[key]
+            if len(files) == 1:
+                return archive[files[0]]
+            raise ValueError(
+                f"{path} must contain exactly one array or one of: "
+                + ", ".join(repr(key) for key in preferred_keys)
+            )
+    raise ValueError(f"{path} must be a .npy or .npz file, got suffix {path.suffix!r}.")
+
+
+def _load_energy_grad_frame(path: Path, n_params: Optional[int]) -> np.ndarray:
+    """Per-frame ``energy_grad_frame`` stack of one ``reduce_stack=True`` post result.
+
+    ``n_params`` is the width every window must share (``None`` for the first).
+    """
+    with open(path, "rb") as handle:
+        post_result = pickle.load(handle)
+    if "energy_grad_frame" not in post_result:
+        raise KeyError(
+            f"{path} does not contain 'energy_grad_frame'. "
+            "Expected a reduce_stack=True post-processing output."
+        )
+    grad_frame = np.asarray(post_result["energy_grad_frame"], dtype=np.float64)
+    if grad_frame.ndim != 2:
+        raise ValueError(
+            f"{path} energy_grad_frame must be 2-D (n_frames, n_params); "
+            f"got shape {grad_frame.shape}."
+        )
+    if n_params is not None and grad_frame.shape[1] != n_params:
+        raise ValueError(
+            "All energy_grad_frame arrays must have the same n_params. "
+            f"Expected {n_params}, got {grad_frame.shape[1]} in {path}."
+        )
+    return grad_frame
+
+
 def load_reweighted_rem_stacks(  # From Ace
     energy_grad_frame_paths: Sequence[str | Path],
     frame_weight_paths: Sequence[str | Path],
@@ -95,49 +141,12 @@ def load_reweighted_rem_stacks(  # From Ace
 
     grad_blocks: list[np.ndarray] = []
     weight_blocks: list[np.ndarray] = []
-    n_params_ref: Optional[int] = None
 
     for grad_path, weight_path in zip(grad_paths, weight_paths):
-        with open(grad_path, "rb") as handle:
-            payload = pickle.load(handle)
-        if "energy_grad_frame" not in payload:
-            raise KeyError(
-                f"{grad_path} does not contain 'energy_grad_frame'. "
-                "Expected a reduce_stack=True REM output."
-            )
-        grad_frame = np.asarray(payload["energy_grad_frame"], dtype=np.float64)
-        if grad_frame.ndim != 2:
-            raise ValueError(
-                f"{grad_path} energy_grad_frame must be 2-D (n_frames, n_params); "
-                f"got shape {grad_frame.shape}."
-            )
-        if n_params_ref is None:
-            n_params_ref = int(grad_frame.shape[1])
-        elif grad_frame.shape[1] != n_params_ref:
-            raise ValueError(
-                "All energy_grad_frame arrays must have the same n_params. "
-                f"Expected {n_params_ref}, got {grad_frame.shape[1]} in {grad_path}."
-            )
-
-        suffix = weight_path.suffix.lower()
-        if suffix == ".npy":
-            weight = np.load(weight_path, allow_pickle=False)
-        elif suffix == ".npz":
-            with np.load(weight_path, allow_pickle=False) as payload:
-                files = list(payload.files)
-                if "frame_weight" in payload:
-                    weight = payload["frame_weight"]
-                elif len(files) == 1:
-                    weight = payload[files[0]]
-                else:
-                    raise ValueError(
-                        f"{weight_path} must contain exactly one array or a 'frame_weight' array."
-                    )
-        else:
-            raise ValueError(
-                f"{weight_path} must be a .npy or .npz file, got suffix {weight_path.suffix!r}."
-            )
-
+        grad_frame = _load_energy_grad_frame(
+            grad_path, grad_blocks[0].shape[1] if grad_blocks else None
+        )
+        weight = _load_array_file(weight_path, preferred_keys=("frame_weight",))
         weight_arr = np.asarray(weight, dtype=np.float64).reshape(-1)
         if weight_arr.size != grad_frame.shape[0]:
             raise ValueError(
@@ -278,11 +287,6 @@ class REMTrainerAnalytic(BaseTrainer):
         "energy_grad_CG": "np.ndarray; shape (n_params,); CG ensemble average <dU/dλ>_CG",
         "meta": "dict; diagnostics (step_index, grad_norm, update_norm, need_hessian, ...)",
     }
-
-    @classmethod
-    def schema(cls) -> Dict[str, Any]:
-        """Return a dict with `batch` and `return` schema for introspection."""
-        return {"batch": cls.BATCH_SCHEMA, "return": cls.RETURN_SCHEMA}
 
     @staticmethod
     def make_batch(

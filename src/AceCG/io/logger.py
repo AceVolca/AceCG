@@ -1,4 +1,4 @@
-"""Small screen-logging helpers with user-timezone timestamps."""
+"""Screen logging with user-timezone timestamps, and the per-run scalar log."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import TextIO
 
 
@@ -60,16 +61,18 @@ class ScreenLogger:
         Component label included in every line.
     start_time : float, optional
         Monotonic timestamp used to report elapsed seconds.
-    stream : TextIO, default=sys.stdout
-        Output stream for info/warning messages.
-    error_stream : TextIO, default=sys.stderr
-        Output stream for error messages.
+    stream : TextIO, optional
+        Output stream for info/warning messages; ``sys.stdout`` at print time
+        by default.
+    error_stream : TextIO, optional
+        Output stream for error messages; ``sys.stderr`` at print time by
+        default.
     """
 
     component: str
     start_time: float | None = None
-    stream: TextIO = sys.stdout
-    error_stream: TextIO = sys.stderr
+    stream: TextIO | None = None
+    error_stream: TextIO | None = None
 
     def _emit(
         self,
@@ -84,8 +87,10 @@ class ScreenLogger:
         if elapsed is None and self.start_time is not None:
             elapsed = time.monotonic() - self.start_time
         target = stream
-        if target is None:
-            target = self.error_stream if level.upper() == "ERROR" else self.stream
+        if target is None and level.upper() == "ERROR":
+            target = self.error_stream or sys.stderr
+        elif target is None:
+            target = self.stream or sys.stdout
         print(
             format_screen_message(
                 self.component,
@@ -133,8 +138,8 @@ def get_screen_logger(
     component: str,
     *,
     start_time: float | None = None,
-    stream: TextIO = sys.stdout,
-    error_stream: TextIO = sys.stderr,
+    stream: TextIO | None = None,
+    error_stream: TextIO | None = None,
 ) -> ScreenLogger:
     """Create a :class:`ScreenLogger`.
 
@@ -160,3 +165,32 @@ def get_screen_logger(
         stream=stream,
         error_stream=error_stream,
     )
+
+
+class ScalarLog:
+    """Append-only ``step name value`` table of training scalars.
+
+    It offers the ``add_scalar(name, value, step)`` call of TensorBoard
+    writers, so trainers and workflows can share one channel.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+
+    def add_scalar(self, name: str, value: float, step: int) -> None:
+        new = not self.path.exists()
+        with self.path.open("a", encoding="utf-8") as handle:
+            if new:
+                handle.write("step\tname\tvalue\n")
+            handle.write(f"{int(step)}\t{name}\t{float(value):.17g}\n")
+
+
+def read_scalar_log(path: str | Path, name: str) -> dict[int, float]:
+    """Return ``{step: value}`` for one scalar; a resumed step keeps its last value."""
+    values: dict[int, float] = {}
+    lines = Path(path).read_text(encoding="utf-8").splitlines()[1:]
+    for line in lines:
+        step, label, value = line.split("\t")
+        if label == name:
+            values[int(step)] = float(value)
+    return values

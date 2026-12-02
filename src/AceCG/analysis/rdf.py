@@ -116,6 +116,7 @@ def _binning(
     *,
     variable: str,
     nbins: int,
+    x_min: float = 0.0,
     x_max: Optional[float],
     periodic_dihedral: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -123,7 +124,9 @@ def _binning(
     if variable == "distance":
         if x_max is None:
             raise ValueError("x_max/r_max must be provided for distance distributions.")
-        edges = np.linspace(0.0, float(x_max), int(nbins) + 1, dtype=np.float64)
+        if float(x_min) < 0.0 or float(x_min) >= float(x_max):
+            raise ValueError("distance x_min must satisfy 0 <= x_min < x_max")
+        edges = np.linspace(float(x_min), float(x_max), int(nbins) + 1, dtype=np.float64)
     elif variable == "angle":
         # Native scale is degrees, matching compute_frame_geometry's
         # angle_values (F-033: this used to be radians while the values fed
@@ -176,17 +179,6 @@ def _safe_pdf_from_counts(counts: np.ndarray, edges: np.ndarray) -> np.ndarray:
     if total <= 0.0:
         return np.zeros_like(counts, dtype=np.float64)
     return counts / (total * widths)
-
-
-def _distance_pbc(ri: np.ndarray, rj: np.ndarray, box: np.ndarray) -> np.ndarray:
-    """Minimum-image distance between rows of ``ri`` and ``rj`` under orthorhombic PBC."""
-    dr = np.asarray(rj - ri, dtype=np.float64)
-    boxv = np.asarray(box[:3], dtype=np.float64)
-    for dim in range(3):
-        L = boxv[dim]
-        if L > 0:
-            dr[:, dim] -= np.round(dr[:, dim] / L) * L
-    return np.sqrt(np.einsum("ij,ij->i", dr, dr))
 
 
 def _as_cache_mapping(source: Any) -> Optional[Mapping[int, Any]]:
@@ -311,6 +303,8 @@ def init_distribution_state(
     interaction_keys: Optional[Iterable[InteractionKey]] = None,
     mode_by_key: Optional[Mapping[InteractionKey, str]] = None,
     cutoff: float = 30.0,
+    pair_r_min: float = 0.0,
+    bond_r_min: float = 0.0,
     r_max: Optional[float] = None,
     nbins_pair: int = 200,
     nbins_bond: int = 200,
@@ -335,8 +329,24 @@ def init_distribution_state(
     else:
         sel_indices = np.asarray(sel_indices, dtype=np.int32)
 
+    # Resolve and validate every key's mode once; the frame loop only reads it.
+    requested_modes = {} if mode_by_key is None else dict(mode_by_key)
+    resolved_modes: dict[InteractionKey, str] = {}
+    for key in pair_keys:
+        mode = str(requested_modes.get(key, default_pair_mode)).lower()
+        if mode not in ("rdf", "pdf"):
+            raise ValueError(f"Pair key {key}: mode must be 'rdf' or 'pdf', got {mode!r}")
+        resolved_modes[key] = mode
+    for key in (*bond_keys, *angle_keys, *dihedral_keys):
+        mode = str(requested_modes.get(key, default_bonded_mode)).lower()
+        if mode != "pdf":
+            raise ValueError(
+                f"{key.style.capitalize()} key {key}: only 'pdf' is supported, got {mode!r}"
+            )
+        resolved_modes[key] = mode
+
     state: dict[str, Any] = {
-        "mode_by_key": {} if mode_by_key is None else dict(mode_by_key),
+        "mode_by_key": resolved_modes,
         "default_pair_mode": str(default_pair_mode),
         "default_bonded_mode": str(default_bonded_mode),
         "angle_degrees": bool(angle_degrees),
@@ -353,7 +363,8 @@ def init_distribution_state(
     if pair_keys:
         pair_r_max = float(cutoff) if r_max is None else float(r_max)
         pair_edges, pair_centers = _binning(
-            variable="distance", nbins=nbins_pair, x_max=pair_r_max, periodic_dihedral=True
+            variable="distance", nbins=nbins_pair, x_min=pair_r_min,
+            x_max=pair_r_max, periodic_dihedral=True
         )
         shell_vol = (4.0 / 3.0) * np.pi * (pair_edges[1:] ** 3 - pair_edges[:-1] ** 3)
         type_counts = _count_atoms_by_type(topology_arrays, sel_indices)
@@ -379,7 +390,8 @@ def init_distribution_state(
     if bond_keys:
         bond_r_max = 30.0 if r_max is None else float(r_max)
         bond_edges, bond_centers = _binning(
-            variable="distance", nbins=nbins_bond, x_max=bond_r_max, periodic_dihedral=True
+            variable="distance", nbins=nbins_bond, x_min=bond_r_min,
+            x_max=bond_r_max, periodic_dihedral=True
         )
         bonds = np.asarray(topology_arrays.bonds, dtype=np.int32)
         key_index = np.asarray(topology_arrays.bond_key_index, dtype=np.int32)
@@ -444,53 +456,49 @@ def accumulate_distribution_frame(
     *,
     frame_weight: float = 1.0,
 ) -> None:
-    """Accumulate one frame of geometry values into a distribution state."""
+    """Accumulate one frame of geometry values into a distribution state.
+
+    Values are histogrammed in their native dtype (float32 from the frame
+    geometry) against the float64 edges: NumPy compares each value against
+    the float64 edges exactly, so the counts equal those of a float64 copy.
+    """
     w = float(frame_weight)
 
-    for key in state.get("pair_keys", []):
-        dist = np.asarray(frame_geometry.pair_distances.get(key, np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if dist.size:
+    pair_keys = state.get("pair_keys", [])
+    if pair_keys:
+        volume = float(np.prod(np.asarray(frame_geometry.box[:3], dtype=np.float64)))
+    for key in pair_keys:
+        dist = frame_geometry.pair_distances.get(key)
+        if dist is not None and dist.size:
             hist, _ = np.histogram(dist, bins=state["pair_edges"])
             state["pair_hist_by_key"][key] += w * hist
-        mode = state.get("mode_by_key", {}).get(key, state.get("default_pair_mode", "rdf")).lower()
-        if mode == "rdf":
+        if state["mode_by_key"][key] == "rdf":
             meta = state["pair_meta_by_key"][key]
-            volume = float(np.prod(np.asarray(frame_geometry.box[:3], dtype=np.float64)))
             state["pair_expected_by_key"][key] += w * _expected_shell_count_per_frame(
                 n_i=int(meta["n_type_i"]),
                 n_j=int(meta["n_type_j"]),
                 volume=volume,
-                shell_vol=np.asarray(state["pair_shell_vol"], dtype=np.float64),
+                shell_vol=state["pair_shell_vol"],
                 same_type=bool(meta["same_type"]),
             )
-        elif mode != "pdf":
-            raise ValueError(f"Pair key {key}: mode must be 'rdf' or 'pdf', got {mode!r}")
 
     for key in state.get("bond_keys", []):
-        mode = state.get("mode_by_key", {}).get(key, state.get("default_bonded_mode", "pdf")).lower()
-        if mode != "pdf":
-            raise ValueError(f"Bond key {key}: only 'pdf' is supported, got {mode!r}")
-        vals = np.asarray(frame_geometry.bond_distances.get(key, np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if vals.size:
+        vals = frame_geometry.bond_distances.get(key)
+        if vals is not None and vals.size:
             hist, _ = np.histogram(vals, bins=state["bond_edges"])
             state["bond_hist_by_key"][key] += w * hist
 
     for key in state.get("angle_keys", []):
-        mode = state.get("mode_by_key", {}).get(key, state.get("default_bonded_mode", "pdf")).lower()
-        if mode != "pdf":
-            raise ValueError(f"Angle key {key}: only 'pdf' is supported, got {mode!r}")
-        vals = np.asarray(frame_geometry.angle_values.get(key, np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if vals.size:
+        vals = frame_geometry.angle_values.get(key)
+        if vals is not None and vals.size:
             hist, _ = np.histogram(vals, bins=state["angle_edges"])
             state["angle_hist_by_key"][key] += w * hist
 
+    periodic = bool(state.get("dihedral_periodic", True))
     for key in state.get("dihedral_keys", []):
-        mode = state.get("mode_by_key", {}).get(key, state.get("default_bonded_mode", "pdf")).lower()
-        if mode != "pdf":
-            raise ValueError(f"Dihedral key {key}: only 'pdf' is supported, got {mode!r}")
-        vals = np.asarray(frame_geometry.dihedral_values.get(key, np.empty(0, dtype=np.float64)), dtype=np.float64)
-        if vals.size:
-            if not bool(state.get("dihedral_periodic", True)):
+        vals = frame_geometry.dihedral_values.get(key)
+        if vals is not None and vals.size:
+            if not periodic:
                 vals = np.abs(vals)
             hist, _ = np.histogram(vals, bins=state["dihedral_edges"])
             state["dihedral_hist_by_key"][key] += w * hist
@@ -527,7 +535,11 @@ def finalize_distribution_state(state: dict[str, Any]) -> Dict[InteractionKey, D
             variable="distance",
             n_frames=n_frames,
             weight_sum=weight_sum,
-            meta={"n_type_i": int(meta["n_type_i"]), "n_type_j": int(meta["n_type_j"])},
+            meta={
+                "n_type_i": int(meta["n_type_i"]),
+                "n_type_j": int(meta["n_type_j"]),
+                "units": "angstrom",
+            },
         )
 
     for key in state.get("bond_keys", []):
@@ -543,7 +555,7 @@ def finalize_distribution_state(state: dict[str, Any]) -> Dict[InteractionKey, D
             variable="distance",
             n_frames=n_frames,
             weight_sum=weight_sum,
-            meta=dict(state["bond_meta_by_key"][key]),
+            meta={**dict(state["bond_meta_by_key"][key]), "units": "angstrom"},
         )
 
     # angle_edges/angle_centers are stored in degrees (native to _binning and
@@ -568,7 +580,10 @@ def finalize_distribution_state(state: dict[str, Any]) -> Dict[InteractionKey, D
             variable="angle",
             n_frames=n_frames,
             weight_sum=weight_sum,
-            meta=dict(state["angle_meta_by_key"][key]),
+            meta={
+                **dict(state["angle_meta_by_key"][key]),
+                "units": "degrees" if angle_degrees else "radians",
+            },
         )
 
     # Same reasoning as angle_edges above.
@@ -590,7 +605,10 @@ def finalize_distribution_state(state: dict[str, Any]) -> Dict[InteractionKey, D
             variable="dihedral",
             n_frames=n_frames,
             weight_sum=weight_sum,
-            meta=dict(state["dihedral_meta_by_key"][key]),
+            meta={
+                **dict(state["dihedral_meta_by_key"][key]),
+                "units": "degrees" if dihedral_degrees else "radians",
+            },
         )
 
     return results
@@ -607,6 +625,7 @@ def pair_distributions(
     end: Optional[int] = None,
     every: int = 1,
     cutoff: float = 30.0,
+    r_min: float = 0.0,
     r_max: Optional[float] = None,
     nbins: int = 200,
     exclude_option: str = "resid",
@@ -637,6 +656,7 @@ def pair_distributions(
         end=end,
         every=every,
         cutoff=cutoff,
+        pair_r_min=r_min,
         r_max=r_max,
         nbins_pair=nbins,
         exclude_option=exclude_option,
@@ -657,6 +677,7 @@ def bond_distributions(
     end: Optional[int] = None,
     every: int = 1,
     nbins: int = 200,
+    r_min: float = 0.0,
     r_max: Optional[float] = None,
     mode_by_key: Optional[Mapping[InteractionKey, str]] = None,
     default_mode: str = "pdf",
@@ -678,6 +699,7 @@ def bond_distributions(
         start=start,
         end=end,
         every=every,
+        bond_r_min=r_min,
         r_max=r_max,
         nbins_bond=nbins,
         default_pair_mode="rdf",
@@ -781,6 +803,8 @@ def interaction_distributions(
     end: Optional[int] = None,
     every: int = 1,
     cutoff: float = 30.0,
+    pair_r_min: float = 0.0,
+    bond_r_min: float = 0.0,
     r_max: Optional[float] = None,
     nbins_pair: int = 200,
     nbins_bond: int = 200,
@@ -813,6 +837,8 @@ def interaction_distributions(
         interaction_keys=keys,
         mode_by_key=mode_by_key,
         cutoff=float(cutoff),
+        pair_r_min=float(pair_r_min),
+        bond_r_min=float(bond_r_min),
         r_max=r_max,
         nbins_pair=nbins_pair,
         nbins_bond=nbins_bond,
@@ -854,6 +880,8 @@ def multi_source_interaction_distributions(
     ends: Optional[int] | Sequence[Optional[int]] = None,
     everys: int | Sequence[int] = 1,
     cutoff: float = 30.0,
+    pair_r_min: float = 0.0,
+    bond_r_min: float = 0.0,
     r_max: Optional[float] = None,
     nbins_pair: int = 200,
     nbins_bond: int = 200,
@@ -916,6 +944,8 @@ def multi_source_interaction_distributions(
         interaction_keys=keys,
         mode_by_key=mode_by_key,
         cutoff=float(cutoff),
+        pair_r_min=float(pair_r_min),
+        bond_r_min=float(bond_r_min),
         r_max=r_max,
         nbins_pair=nbins_pair,
         nbins_bond=nbins_bond,

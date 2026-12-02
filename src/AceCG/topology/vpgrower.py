@@ -155,6 +155,7 @@ class VPBondSpec:
     carrier_name: str
     k: float
     r0: float
+    k_outer: Optional[float] = None
     astable: bool = False
 
 
@@ -690,9 +691,10 @@ def _resolve_vp_specs(
     vp_name_set = set(vp_names)
     bond_specs: List[VPBondSpec] = []
     for bdef in vp_config.bonds:
-        if bdef.pot_style != "harmonic":
+        if bdef.pot_style not in {"harmonic", "asymmetric_harmonic"}:
             raise NotImplementedError(
-                f"VP bond pot_style={bdef.pot_style!r} not supported (harmonic only)."
+                f"VP bond pot_style={bdef.pot_style!r} not supported "
+                "(harmonic or asymmetric_harmonic only)."
             )
         resolved = tuple(
             label if label in vp_name_set else name_resolver.resolve_label(label)
@@ -704,7 +706,17 @@ def _resolve_vp_specs(
                 f"[vp_bonds] entry {bdef.type_keys!r} must contain exactly one VP name."
             )
         carrier_label = resolved[0] if resolved[1] == vp_label else resolved[1]
-        k = float(bdef.pot_kwargs.get("k"))
+        if bdef.pot_style == "asymmetric_harmonic":
+            k = float(bdef.pot_kwargs.get("k_inner"))
+            k_outer = float(bdef.pot_kwargs.get("k_outer"))
+            if not _interaction_astable(bdef):
+                raise ValueError(
+                    "asymmetric_harmonic VP bonds require astable=yes so LAMMPS "
+                    "receives the piecewise potential exactly"
+                )
+        else:
+            k = float(bdef.pot_kwargs.get("k"))
+            k_outer = None
         r0 = float(bdef.pot_kwargs.get("r0"))
         bond_specs.append(
             VPBondSpec(
@@ -712,6 +724,7 @@ def _resolve_vp_specs(
                 carrier_name=carrier_label,
                 k=k,
                 r0=r0,
+                k_outer=k_outer,
                 astable=_interaction_astable(bdef),
             )
         )
